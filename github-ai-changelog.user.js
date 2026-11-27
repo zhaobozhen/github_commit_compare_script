@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub AI Changelog
 // @namespace    https://github.com/zhaobozhen/github_commit_compare_script
-// @version      0.2.7
+// @version      0.2.8
 // @description  在 GitHub 仓库页提供入口，对比任意两个 Commit 或 Tag 并通过自定义 AI 服务生成人类可读的变更日志
 // @author       zhaobozhen
 // @match        https://github.com/*
@@ -2134,7 +2134,20 @@
   }
 
   const TRIGGER_CSS = `
-    :host { display: inline-flex; align-items: center; vertical-align: middle; }
+    :host {
+      display: inline-flex;
+      align-items: center;
+      vertical-align: middle;
+      --gh-btn-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+      --gh-btn-font-size: 12px;
+      --gh-btn-font-weight: 500;
+      --gh-btn-line-height: 20px;
+      --gh-btn-height: 28px;
+      --gh-btn-radius: 6px;
+      --gh-btn-border-width: 1px;
+      --gh-btn-border-style: solid;
+      --gh-btn-padding-inline: 10px;
+    }
     :host(.is-floating) {
       position: fixed;
       right: 20px;
@@ -2145,14 +2158,14 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      height: 28px;
-      padding: 0 10px;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
-      font-size: 12px;
-      font-weight: 500;
-      line-height: 20px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
+      height: var(--gh-btn-height);
+      padding-inline: var(--gh-btn-padding-inline);
+      font-family: var(--gh-btn-font-family);
+      font-size: var(--gh-btn-font-size);
+      font-weight: var(--gh-btn-font-weight);
+      line-height: var(--gh-btn-line-height);
+      border-radius: var(--gh-btn-radius);
+      border: var(--gh-btn-border-width) var(--gh-btn-border-style) var(--border);
       background: var(--bg);
       color: var(--fg);
       cursor: pointer;
@@ -2170,22 +2183,23 @@
       border-radius: 999px;
       box-shadow: 0 4px 14px rgba(0, 0, 0, 0.2);
       font-size: 13px;
+      font-weight: 500;
     }
     .spark { color: var(--accent); font-size: 13px; line-height: 1; }
     :host([data-theme="light"]) {
-      --bg: #f6f8fa;
-      --bg-hover: #eff2f5;
-      --fg: #1f2328;
-      --border: rgba(31, 35, 40, 0.15);
-      --border-hover: rgba(31, 35, 40, 0.25);
+      --bg: var(--gh-btn-bg, #f6f8fa);
+      --bg-hover: var(--gh-btn-hover-bg, #eff2f5);
+      --fg: var(--gh-btn-fg, #1f2328);
+      --border: var(--gh-btn-border, rgba(31, 35, 40, 0.15));
+      --border-hover: var(--gh-btn-hover-border, rgba(31, 35, 40, 0.25));
       --accent: #0969da;
     }
     :host([data-theme="dark"]) {
-      --bg: #21262d;
-      --bg-hover: #30363d;
-      --fg: #e6edf3;
-      --border: rgba(240, 246, 252, 0.14);
-      --border-hover: rgba(240, 246, 252, 0.28);
+      --bg: var(--gh-btn-bg, #21262d);
+      --bg-hover: var(--gh-btn-hover-bg, #30363d);
+      --fg: var(--gh-btn-fg, #e6edf3);
+      --border: var(--gh-btn-border, rgba(240, 246, 252, 0.14));
+      --border-hover: var(--gh-btn-hover-border, rgba(240, 246, 252, 0.28));
       --accent: #58a6ff;
     }
   `;
@@ -2787,12 +2801,78 @@
       stats: null,
       isGenerating: false,
       activeRequest: null,
-      lastHref: ''
+      lastHref: '',
+      lastTheme: ''
     };
 
     let drawerElements = null;
     let mountObserverTimer = null;
     const openMenus = new Set();
+
+    function syncThemeFromBrowser() {
+      syncThemeAttributes();
+    }
+
+    function watchThemeChanges() {
+      if (window.matchMedia) {
+        const themeQuery = window.matchMedia('(prefers-color-scheme: dark)');
+        if (typeof themeQuery.addEventListener === 'function') {
+          themeQuery.addEventListener('change', () => {
+            syncThemeFromBrowser();
+            window.setTimeout(syncThemeFromBrowser, 0);
+          });
+        } else if (typeof themeQuery.addListener === 'function') {
+          themeQuery.addListener(() => {
+            syncThemeFromBrowser();
+            window.setTimeout(syncThemeFromBrowser, 0);
+          });
+        }
+      }
+    }
+
+    function readGitHubButtonStyle(sourceButton) {
+      if (!sourceButton || typeof window.getComputedStyle !== 'function') {
+        return {};
+      }
+      const computed = window.getComputedStyle(sourceButton);
+      const styleValue = (property) => computed.getPropertyValue(property).trim();
+      const borderColor = styleValue('border-top-color') || styleValue('border-color');
+      return {
+        '--gh-btn-font-family': styleValue('font-family'),
+        '--gh-btn-font-size': styleValue('font-size'),
+        '--gh-btn-font-weight': styleValue('font-weight'),
+        '--gh-btn-line-height': styleValue('line-height'),
+        '--gh-btn-height': styleValue('height'),
+        '--gh-btn-radius': styleValue('border-top-left-radius') || styleValue('border-radius'),
+        '--gh-btn-border-width': styleValue('border-top-width') || styleValue('border-width'),
+        '--gh-btn-border-style': styleValue('border-top-style') || styleValue('border-style'),
+        '--gh-btn-padding-inline': styleValue('padding-left'),
+        '--gh-btn-bg': styleValue('background-color'),
+        '--gh-btn-fg': styleValue('color'),
+        '--gh-btn-border': borderColor
+      };
+    }
+
+    function syncInlineTriggerStyle() {
+      const host = document.getElementById(TRIGGER_HOST_ID);
+      if (!host || !host.shadowRoot) {
+        return;
+      }
+      const listItem = host.closest('li[data-gh-ai-changelog="1"]');
+      const reference = listItem?.nextElementSibling?.querySelector('button, a[data-component="Button"], a[role="button"], summary')
+        || document.querySelector('ul[data-testid="repo-header-actions"] button, ul[data-testid="repo-header-actions"] a[data-component="Button"], #repository-container-header ul.pagehead-actions button, ul.pagehead-actions button');
+      if (!reference) {
+        return;
+      }
+      const variables = readGitHubButtonStyle(reference);
+      variables['--gh-btn-hover-bg'] = variables['--gh-btn-bg'];
+      variables['--gh-btn-hover-border'] = variables['--gh-btn-border'];
+      for (const [name, value] of Object.entries(variables)) {
+        if (value) {
+          host.style.setProperty(name, value);
+        }
+      }
+    }
 
     function createOcticonSvg(pathData, className = '') {
       const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -3165,6 +3245,8 @@
           host.setAttribute('data-theme', theme);
         }
       }
+      state.lastTheme = theme;
+      syncInlineTriggerStyle();
     }
 
     function ensureDrawer() {
@@ -4436,6 +4518,7 @@
       GM_registerMenuCommand('配置 AI 服务与偏好', () => openDrawer('settings'));
     }
 
+    watchThemeChanges();
     syncRepoMount();
     document.addEventListener('turbo:load', syncRepoMount);
     document.addEventListener('turbo:render', syncRepoMount);
@@ -4449,6 +4532,7 @@
         mountObserverTimer = setTimeout(() => {
           mountObserverTimer = null;
           const urlChanged = state.lastHref !== window.location.href;
+          const themeChanged = state.lastTheme !== (isDarkThemeActive() ? 'dark' : 'light');
           const inlineHost = document.getElementById(TRIGGER_HOST_ID);
           const inlineParent = inlineHost && inlineHost.closest('li[data-gh-ai-changelog="1"]');
           const inlineNotLeftmost = Boolean(
@@ -4459,12 +4543,17 @@
             && !inlineHost
             && !document.getElementById(FLOATING_HOST_ID)
           );
-          if (urlChanged || missingTrigger || inlineNotLeftmost) {
+          if (urlChanged || themeChanged || missingTrigger || inlineNotLeftmost) {
             syncRepoMount();
           }
         }, 160);
       });
-      observer.observe(document.body, { childList: true, subtree: true });
+      observer.observe(document, {
+        attributes: true,
+        attributeFilter: ['data-color-mode', 'color-mode'],
+        childList: true,
+        subtree: true
+      });
     }
   }
 
