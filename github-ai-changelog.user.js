@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub AI Changelog
 // @namespace    https://github.com/zhaobozhen/github_commit_compare_script
-// @version      0.2.8
+// @version      0.2.9
 // @description  在 GitHub 仓库页提供入口，对比任意两个 Commit 或 Tag 并通过自定义 AI 服务生成人类可读的变更日志
 // @author       zhaobozhen
 // @match        https://github.com/*
@@ -2853,14 +2853,38 @@
       };
     }
 
+    function isEnabledStyleReference(element) {
+      if (!element || element.disabled
+        || element.getAttribute('aria-disabled') === 'true'
+        || element.getAttribute('data-loading') === 'true') {
+        return false;
+      }
+      if (typeof window.getComputedStyle === 'function') {
+        return window.getComputedStyle(element).cursor !== 'not-allowed';
+      }
+      return true;
+    }
+
+    function findStyleReference(host) {
+      const listItem = host.closest('li[data-gh-ai-changelog="1"]');
+      const siblings = listItem && listItem.parentElement
+        ? [...listItem.parentElement.children].slice(1)
+        : [];
+      const siblingButtons = siblings.flatMap((sibling) => [
+        ...sibling.querySelectorAll('button, a[data-component="Button"], a[role="button"], summary')
+      ]);
+      const actionButtons = [...document.querySelectorAll(
+        'ul[data-testid="repo-header-actions"] button, ul[data-testid="repo-header-actions"] a[data-component="Button"], #repository-container-header ul.pagehead-actions button, ul.pagehead-actions button'
+      )];
+      return [...siblingButtons, ...actionButtons].find(isEnabledStyleReference) || null;
+    }
+
     function syncInlineTriggerStyle() {
       const host = document.getElementById(TRIGGER_HOST_ID);
       if (!host || !host.shadowRoot) {
         return;
       }
-      const listItem = host.closest('li[data-gh-ai-changelog="1"]');
-      const reference = listItem?.nextElementSibling?.querySelector('button, a[data-component="Button"], a[role="button"], summary')
-        || document.querySelector('ul[data-testid="repo-header-actions"] button, ul[data-testid="repo-header-actions"] a[data-component="Button"], #repository-container-header ul.pagehead-actions button, ul.pagehead-actions button');
+      const reference = findStyleReference(host);
       if (!reference) {
         return;
       }
@@ -4531,6 +4555,7 @@
         }
         mountObserverTimer = setTimeout(() => {
           mountObserverTimer = null;
+          syncInlineTriggerStyle();
           const urlChanged = state.lastHref !== window.location.href;
           const themeChanged = state.lastTheme !== (isDarkThemeActive() ? 'dark' : 'light');
           const inlineHost = document.getElementById(TRIGGER_HOST_ID);
@@ -4550,7 +4575,7 @@
       });
       observer.observe(document, {
         attributes: true,
-        attributeFilter: ['data-color-mode', 'color-mode'],
+        attributeFilter: ['data-color-mode', 'color-mode', 'aria-disabled', 'disabled', 'data-loading'],
         childList: true,
         subtree: true
       });
