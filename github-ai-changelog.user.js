@@ -371,12 +371,18 @@
       }
     }
 
+    // GitHub also links directly to a commit from a pull request's Commits tab.
+    const commitDetail = segments.length === 4 && segments[2] === 'commit';
+    const pullCommitDetail = segments.length === 6 && segments[2] === 'pull'
+      && /^[1-9]\d*$/.test(segments[3]) && ['changes', 'commits'].includes(segments[4]);
+    const commitSha = (commitDetail || pullCommitDetail) && segments.at(-1);
     return {
       owner,
       repo,
       repoFullName: `${owner}/${repo}`,
       compareBase,
-      compareHead
+      compareHead,
+      ...(/^[a-f0-9]{7,40}$/i.test(commitSha || '') ? { commitSha: commitSha.toLowerCase() } : {})
     };
   }
 
@@ -386,6 +392,65 @@
     const encBase = encodeURIComponent(base.trim());
     const encHead = encodeURIComponent(head.trim());
     return `https://api.github.com/repos/${encOwner}/${encRepo}/compare/${encBase}...${encHead}`;
+  }
+
+  async function loadSingleCommitComparison(owner, repo, sha, requestPage) {
+    if (typeof sha !== 'string' || !/^[a-f0-9]{7,40}$/i.test(sha)) {
+      throw new Error('当前提交的 SHA 无效。');
+    }
+    const endpoint = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits`;
+    const fullSha = /^[a-f0-9]{40}$/i;
+    const files = [];
+    const filenames = new Set();
+    let head = sha.toLowerCase();
+    let commit;
+    let parents;
+    for (let page = 1; ; page++) {
+      // Only the presence of rel=next matters. Build the authenticated URL locally and pin the full SHA.
+      const url = `${endpoint}/${head}?per_page=100` + (page > 1 ? `&page=${page}` : '');
+      const response = await requestPage(url);
+      if (response.status !== 200) {
+        throw new Error(formatGitHubError(response.status, response.responseText, response.responseHeaders));
+      }
+      const data = JSON.parse(response.responseText);
+      if (typeof data?.sha !== 'string' || !fullSha.test(data.sha)
+        || !data.sha.toLowerCase().startsWith(head) || !Array.isArray(data.files)) {
+        throw new Error('GitHub 返回的文件清单与当前提交不匹配。');
+      }
+      if (page === 1) {
+        if (typeof data.commit?.message !== 'string' || !Array.isArray(data.parents)
+          || !data.parents.every(parent => typeof parent?.sha === 'string' && fullSha.test(parent.sha))) {
+          throw new Error('GitHub 返回的提交说明或父提交信息无效。');
+        }
+        head = data.sha.toLowerCase();
+        commit = data.commit;
+        parents = data.parents;
+      }
+      for (const file of data.files) {
+        if (typeof file?.filename !== 'string' || !file.filename || filenames.has(file.filename)) {
+          throw new Error('GitHub 返回了无效或重复的提交文件。');
+        }
+        filenames.add(file.filename);
+        files.push(file);
+      }
+      if (files.length > 3000) throw new Error('GitHub 返回的文件数量超过提交接口上限。');
+      if (files.length === 3000 || !/^link:[^\r\n]*;\s*rel="next"/im.test(response.responseHeaders || '')) break;
+      if (!data.files.length || page >= 30) throw new Error('GitHub 提交文件分页不完整，请重试。');
+    }
+    const base = parents[0]?.sha.toLowerCase() || '空树';
+    return {
+      base,
+      head,
+      compareData: {
+        singleCommit: true,
+        parentCount: parents.length,
+        ...(parents.length ? { base_commit: { sha: base } } : {}),
+        total_commits: 1,
+        commits: [{ sha: head, commit }],
+        files,
+        filesTruncated: files.length === 3000
+      }
+    };
   }
 
   async function completeCompareCommits(compareData, pinnedCompareUrl, requestPage, onProgress) {
@@ -524,10 +589,13 @@
       && report.base === base.trim() && report.head === head.trim());
   }
 
-  function reportRangeWarning(report, repoFullName, base, head) {
+  function reportRangeWarning(report, repoFullName, base, head, singleCommit = false) {
     if (!report) return '';
     if (!reportMatchesRange(report, repoFullName, base, head)) {
       return `当前显示的是 ${report.repoFullName}（${report.base} → ${report.head}）的报告。请为所选范围生成日志后再复制 Release 正文。`;
+    }
+    if (Boolean(report.singleCommit) !== Boolean(singleCommit)) {
+      return '当前报告的分析方式与所选范围不同，请重新生成后再复制 Release 正文。';
     }
     if (!report.revision || !report.latestRevision || report.revision === report.latestRevision) return '';
     const latest = report.latestRevision.split('...');
@@ -663,7 +731,8 @@
       : commits.length;
 
     const commitsTruncated = totalCommits > commits.length;
-    const filesTruncated = files.length >= 300;
+    const singleCommit = compareData?.singleCommit === true;
+    const filesTruncated = singleCommit ? compareData.filesTruncated : files.length >= 300;
 
     let totalAdditions = 0;
     let totalDeletions = 0;
@@ -770,36 +839,41 @@
         '你是资深发布经理。依据提供的提交与 Diff 生成面向用户的【简体中文】变更日志。',
         '语言约束：summary、title、detail 必须全部使用【简体中文】，即使原始提交为英文也须意译为自然中文。',
         '仅输出单个合法 JSON 对象（禁用 Markdown 围栏与多余文字），Schema：'
-          + '{"summary":"用 2 到 3 句简体中文概括本次核心变更","sections":{"breaking":[],"features":[{"title":"简短标题(<=12字)","detail":"1句说明行为变化与影响","commits":["abc1234"]}],"fixes":[],"performance":[],"refactoring":[],"chore":[]}}',
-        '归类与质量：1) sections 严禁全部留空！必须根据 Diff 至少提取 1 到 5 条条目（通常放入 features、fixes 或 chore）；2) 将关联提交合并为一条主题变更，禁止逐条复读 commit；3) 仅保留真实改变行为/构建的内容，忽略纯格式化/无意义琐碎改动；4) 禁止罗列类名、符号名、文件路径、Markdown 标题或统计信息；5) commits 仅引用输入中的真实短 SHA，严禁编造。'
+          + '{"summary":"用 2 到 3 句简体中文概括本次核心变更","sections":{"breaking":[],"features":[{"title":"简短标题(<=12字)","detail":"1句说明行为变化与影响","commits":["abc1234"],"flow":{"kind":"sequence","labels":["触发条件","执行步骤","结果"]}}],"fixes":[],"performance":[],"refactoring":[],"chore":[]}}',
+        '归类与质量：1) sections 严禁全部留空！根据提交说明和已提供的 Diff 提取 1 到 5 条变更（通常放入 features、fixes 或 chore）；2) 将关联提交合并为一条主题变更，禁止逐条复读 commit；3) 仅保留真实改变行为/构建的内容，忽略纯格式化/无意义琐碎改动；4) 禁止罗列类名、符号名、文件路径、Markdown 标题或统计信息；5) commits 仅引用输入中的真实短 SHA，严禁编造。'
       ];
     } else if (resolvedLanguage.templateLocale === 'zh-TW') {
       systemLines = [
         '你是資深發布經理。依據提供的提交與 Diff 產生面向使用者的【繁體中文】變更日誌。',
         '語言約束：summary、title、detail 必須全部使用【繁體中文】，即使原始提交為英文也須意譯為自然中文。',
         '僅輸出單個合法 JSON 物件（禁用 Markdown 圍欄與多餘文字），Schema：'
-          + '{"summary":"用 2 到 3 句繁體中文概括本次核心變更","sections":{"breaking":[],"features":[{"title":"簡短標題(<=12字)","detail":"1句說明行為變化與影響","commits":["abc1234"]}],"fixes":[],"performance":[],"refactoring":[],"chore":[]}}',
-        '歸類與品質：1) sections 嚴禁全部留空！必須依據 Diff 至少提取 1 到 5 條項目（通常放入 features、fixes 或 chore）；2) 將關聯提交合併為一條主題變更，禁止逐條複讀 commit；3) 僅保留真實改變行為/建置的內容，忽略無意義瑣碎改動；4) 禁止羅列類別名、符號名、檔案路徑、Markdown 標題或統計資訊；5) commits 僅引用輸入中的真實短 SHA，嚴禁編造。'
+          + '{"summary":"用 2 到 3 句繁體中文概括本次核心變更","sections":{"breaking":[],"features":[{"title":"簡短標題(<=12字)","detail":"1句說明行為變化與影響","commits":["abc1234"],"flow":{"kind":"sequence","labels":["觸發條件","執行步驟","結果"]}}],"fixes":[],"performance":[],"refactoring":[],"chore":[]}}',
+        '歸類與品質：1) sections 嚴禁全部留空！依據提交說明與已提供的 Diff 提取 1 到 5 條變更（通常放入 features、fixes 或 chore）；2) 將關聯提交合併為一條主題變更，禁止逐條複讀 commit；3) 僅保留真實改變行為/建置的內容，忽略無意義瑣碎改動；4) 禁止羅列類別名、符號名、檔案路徑、Markdown 標題或統計資訊；5) commits 僅引用輸入中的真實短 SHA，嚴禁編造。'
       ];
     } else {
       systemLines = [
         `Release changelog generator. Summarize the GitHub compare data strictly in ${resolvedLanguage.aiLanguageName}.`,
-        `Return ONLY one valid JSON object (no code fences or prose): {"summary":"2-3 concise sentences","sections":{"breaking":[],"features":[{"title":"Short title","detail":"1 sentence on behavior and impact","commits":["abc1234"]}],"fixes":[],"performance":[],"refactoring":[],"chore":[]}}`,
-        `Rules: 1) Do NOT leave all sections empty; extract at least 1-5 concrete entries into features, fixes, or chore based on diffs. 2) Merge related commits into cohesive entries instead of parroting raw commit subjects. 3) Cite only real short SHAs from Commits; never invent changes. 4) Do NOT list class names, symbol names, file paths, headings, or stats. 5) Translate all text into natural ${resolvedLanguage.aiLanguageName}.`
+        `Return ONLY one valid JSON object (no code fences or prose): {"summary":"2-3 concise sentences","sections":{"breaking":[],"features":[{"title":"Short title","detail":"1 sentence on behavior and impact","commits":["abc1234"],"flow":{"kind":"sequence","labels":["Trigger","Action","Outcome"]}}],"fixes":[],"performance":[],"refactoring":[],"chore":[]}}`,
+        `Rules: 1) Do NOT leave all sections empty; extract 1-5 concrete changes from the commit messages and any supplied diffs. 2) Merge related commits into cohesive entries instead of parroting raw commit subjects. 3) Cite only real short SHAs from Commits; never invent changes. 4) Do NOT list class names, symbol names, file paths, headings, or stats. 5) Translate all text into natural ${resolvedLanguage.aiLanguageName}.`
       ];
     }
     if (resolvedLanguage.templateLocale === 'zh-CN') {
-      systemLines.push('仅当提交能证实具体流程变化时，可在全篇一个条目上附 flow，并在该条目的 commits 中引用证据。格式为 {"kind":"sequence","labels":["步骤一","步骤二","步骤三"]}。beforeAfter 的标签依次为起点、升级前、升级后、终点；decision 为起点、判断、是的结果、否的结果。每个标签为不超过 48 字的简体中文短句。detail 需独立说明变化，证据不足则省略 flow。');
+      systemLines.push('挑选条目时，先找明确改变步骤顺序、升级前后路径或判断分支的提交。若有，选证据最完整的一项，在该条目内填写 flow 和对应的真实短 SHA。仅有提交摘要时也按此规则判断。sequence 填 3 个依次发生的步骤；beforeAfter 填起点、旧步骤、新步骤、终点；decision 填起点、判断、是的结果、否的结果。每个节点及其连接都须有输入依据；用实际行为替换示例标签，每个标签不超过 48 字，detail 独立说明变化。全篇最多一张图；没有完整证据则省略 flow。');
     } else if (resolvedLanguage.templateLocale === 'zh-TW') {
-      systemLines.push('僅當提交能證實具體流程變化時，可在全篇一個條目上附 flow，並在該條目的 commits 引用依據。格式為 {"kind":"sequence","labels":["步驟一","步驟二","步驟三"]}。beforeAfter 的標籤依序為起點、升級前、升級後、終點；decision 為起點、判斷、是的結果、否的結果。每個標籤為不超過 48 字的繁體中文短句。detail 須獨立說明變化，依據不足則省略 flow。');
+      systemLines.push('挑選條目時，先找明確改變步驟順序、升級前後路徑或判斷分支的提交。若有，選證據最完整的一項，在該條目內填寫 flow 和對應的真實短 SHA。僅有提交摘要時也依此規則判斷。sequence 填 3 個依序發生的步驟；beforeAfter 填起點、舊步驟、新步驟、終點；decision 填起點、判斷、是的結果、否的結果。每個節點及其連線都須有輸入依據；以實際行為替換範例標籤，每個標籤不超過 48 字，detail 須獨立說明變化。整篇最多一張圖；沒有完整依據則省略 flow。');
     } else {
-      systemLines.push('Optionally attach flow to ONE entry when its cited commits establish a workflow change. Use {"kind":"sequence","labels":["First step","Second step","Third step"]}. For beforeAfter supply start, old step, new step, end. For decision supply start, question, yes result, no result. Keep labels in the output language, at most 48 characters each. Explain the change in detail as well. Omit flow without evidence.');
+      systemLines.push('When selecting entries, look for changes to a sequence, an upgrade path or a decision. If present, include the best-supported one with flow and the real short commit SHAs on that entry. Commit messages alone can supply this evidence. For sequence give three ordered steps. For beforeAfter give start, old step, new step, end. For decision give start, question, yes outcome, no outcome. Ground every node and connection in the input. Replace the sample labels with actual behavior in the output language, at most 48 characters each. Explain the change independently in detail. Include at most one flow and omit it if no complete path is supported.');
     }
     if (customPrompt) {
       systemLines.push(`Extra instruction: ${customPrompt}`);
     }
 
     const boundaryNotes = [];
+    if (singleCommit) {
+      const baseline = compareData.parentCount === 0 ? 'the empty tree (initial commit)'
+        : compareData.parentCount > 1 ? 'its first parent (merge commit)' : 'its parent';
+      boundaryNotes.push(`Analyze only the selected commit relative to ${baseline}. Cite the selected commit.`);
+    }
     if (commitsTruncated) {
       boundaryNotes.push(`Commits capped by API: ${commits.length}/${totalCommits}`);
     }
@@ -832,11 +906,11 @@
     }
 
     if (resolvedLanguage.templateLocale === 'zh-CN') {
-      userSections.push('最终输出提醒：请仅返回合法 JSON，sections 严禁全部留空，所有 summary、title、detail 必须全部使用简体中文，不要在变更描述中罗列类名或文件路径。');
+      userSections.push('最终输出提醒：仅返回合法 JSON，sections 严禁全部留空。summary、title、detail 和节点标签必须全部使用简体中文，不要在变更描述中罗列类名或文件路径。检查有证据的流程变化是否已在对应条目填入 flow 和 commits；证据不足则只写文字。');
     } else if (resolvedLanguage.templateLocale === 'zh-TW') {
-      userSections.push('最終輸出提醒：請僅回傳合法 JSON，sections 嚴禁全部留空，所有 summary、title、detail 必須全部使用繁體中文，不要在變更描述中羅列類別名稱或檔案路徑。');
+      userSections.push('最終輸出提醒：僅回傳合法 JSON，sections 嚴禁全部留空。summary、title、detail 和節點標籤必須全部使用繁體中文，不要在變更描述中羅列類別名稱或檔案路徑。檢查有依據的流程變化是否已在對應條目填入 flow 和 commits；依據不足則只寫文字。');
     } else {
-      userSections.push(`FINAL OUTPUT REMINDER: Return only valid JSON. Do not leave all sections empty. Write all "summary", "title", and "detail" values strictly in ${resolvedLanguage.aiLanguageName}, and do not list changed class names or file paths.`);
+      userSections.push(`FINAL OUTPUT REMINDER: Return only valid JSON. Do not leave all sections empty. Write summary, title, detail and node labels strictly in ${resolvedLanguage.aiLanguageName}, and do not list class names or file paths. Check that a supported workflow change has flow and commits on the same entry. Omit flow if the steps lack evidence.`);
     }
 
     const systemPrompt = systemLines.join('\n\n');
@@ -857,6 +931,7 @@
         validShas: commits.map((commitEntry) => String(commitEntry.sha || '').toLowerCase()).filter(Boolean)
       },
       stats: {
+        ...(singleCommit ? { singleCommit: { base, head, parentCount: compareData.parentCount } } : {}),
         promptChars,
         estimatedTokens,
         totalCommits,
@@ -1048,16 +1123,28 @@
   }
 
   const FLOW_NODE_COUNTS = { sequence: 3, beforeAfter: 4, decision: 4 };
-  function normalizeFlowDiagram(flow) {
-    if (!flow || typeof flow.kind !== 'string' || !Object.hasOwn(FLOW_NODE_COUNTS, flow.kind)
-      || !Array.isArray(flow.labels) || flow.labels.length !== FLOW_NODE_COUNTS[flow.kind]) return null;
+  const FLOW_ISSUES = {
+    placement: 'flow 须放在具体变更条目内',
+    emptyEntry: '带有 flow 的条目缺少变更说明',
+    kind: '流程类型无效（支持 sequence、beforeAfter、decision）',
+    count: '节点数量与流程类型不符（顺序流程 3 个，其他类型 4 个）',
+    label: '节点标签须为 1 至 48 个字符的可显示文本',
+    citation: '条目缺少能唯一匹配本次对比的提交引用'
+  };
+  function normalizeFlowDiagram(flow, issues) {
+    function reject(issue) {
+      issues?.add(issue);
+      return null;
+    }
+    if (!flow || typeof flow.kind !== 'string' || !Object.hasOwn(FLOW_NODE_COUNTS, flow.kind)) return reject('kind');
+    if (!Array.isArray(flow.labels) || flow.labels.length !== FLOW_NODE_COUNTS[flow.kind]) return reject('count');
     const labels = [];
     for (const rawLabel of flow.labels) {
-      if (typeof rawLabel !== 'string') return null;
+      if (typeof rawLabel !== 'string') return reject('label');
       const text = rawLabel.replace(/\s+/gu, ' ').trim();
       // Reject invisible-only labels, XML-invalid characters and directional overrides.
       if (!text || !/[^\p{M}\p{Cf}\s]/u.test(text) || /[\p{Cc}\p{Cs}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufffe\uffff]/u.test(text)
-        || [...text].length > 48) return null;
+        || [...text].length > 48) return reject('label');
       labels.push(text);
     }
     return { kind: flow.kind, labels };
@@ -1101,7 +1188,7 @@
     return lines.join('\n');
   }
 
-  function normalizeSectionEntry(rawEntry, validShas) {
+  function normalizeSectionEntry(rawEntry, validShas, flowIssues) {
     if (typeof rawEntry === 'string') {
       const text = rawEntry.trim().replace(/^[-*+]\s+/, '');
       if (!text) {
@@ -1119,11 +1206,13 @@
     if (!rawEntry || typeof rawEntry !== 'object') {
       return [];
     }
+    const hasFlowField = Object.hasOwn(rawEntry, 'flow');
     const nestedItems = rawEntry.items || rawEntry.entries || rawEntry.changes || rawEntry.list;
     if (Array.isArray(nestedItems) && nestedItems.length > 0) {
+      if (hasFlowField) flowIssues?.add('placement');
       const unrolled = [];
       for (const subItem of nestedItems) {
-        unrolled.push(...normalizeSectionEntry(subItem, validShas));
+        unrolled.push(...normalizeSectionEntry(subItem, validShas, flowIssues));
       }
       return unrolled;
     }
@@ -1146,18 +1235,20 @@
       title = '';
     }
     if (!title && !detail) {
+      if (hasFlowField) flowIssues?.add('emptyEntry');
       return [];
     }
     const shaResult = normalizeCommitRefs(rawEntry.commits || rawEntry.commit || rawEntry.shas || rawEntry.sha, validShas);
     const modules = normalizeModuleRefs(rawEntry.modules || rawEntry.files || rawEntry.scope);
-    const flow = shaResult.hasVerifiedCommit && normalizeFlowDiagram(rawEntry.flow);
+    const flow = hasFlowField && normalizeFlowDiagram(rawEntry.flow, flowIssues);
+    if (hasFlowField && !shaResult.hasVerifiedCommit) flowIssues?.add('citation');
     return [{
       entry: {
         title,
         detail,
         commits: shaResult.commits,
         modules,
-        ...(flow ? { flow } : {})
+        ...(flow && shaResult.hasVerifiedCommit ? { flow } : {})
       },
       droppedShasCount: shaResult.droppedCount
     }];
@@ -1172,6 +1263,7 @@
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           const summary = String(parsed.summary || parsed.overview || parsed.executive_summary || '').trim();
           const sections = createEmptySections();
+          const flowIssues = new Set();
           let droppedShasCount = 0;
           let itemCount = 0;
           let hasFlow = false;
@@ -1189,6 +1281,7 @@
           };
 
           const source = parsed.sections || parsed.changes || parsed.categories || parsed.changelog || parsed;
+          if (Object.hasOwn(parsed, 'flow') || Object.hasOwn(source, 'flow')) flowIssues.add('placement');
 
           if (Array.isArray(source)) {
             for (const group of source) {
@@ -1197,7 +1290,7 @@
               }
               const catName = group.category || group.name || group.section || group.type || group.group || '';
               const bucketKey = normalizeSectionKey(catName);
-              const entries = normalizeSectionEntry(group, validShas);
+              const entries = normalizeSectionEntry(group, validShas, flowIssues);
               appendEntryList(bucketKey, entries);
             }
           } else if (source && typeof source === 'object') {
@@ -1208,15 +1301,15 @@
               const bucketKey = normalizeSectionKey(rawKey);
               if (Array.isArray(rawVal)) {
                 for (const rawItem of rawVal) {
-                  appendEntryList(bucketKey, normalizeSectionEntry(rawItem, validShas));
+                  appendEntryList(bucketKey, normalizeSectionEntry(rawItem, validShas, flowIssues));
                 }
               } else if (typeof rawVal === 'string') {
                 const lines = rawVal.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
                 for (const line of lines) {
-                  appendEntryList(bucketKey, normalizeSectionEntry(line, validShas));
+                  appendEntryList(bucketKey, normalizeSectionEntry(line, validShas, flowIssues));
                 }
               } else if (rawVal && typeof rawVal === 'object') {
-                appendEntryList(bucketKey, normalizeSectionEntry(rawVal, validShas));
+                appendEntryList(bucketKey, normalizeSectionEntry(rawVal, validShas, flowIssues));
               }
             }
           }
@@ -1229,7 +1322,8 @@
               fallbackBody: '',
               meta: {
                 itemCount,
-                droppedShasCount
+                droppedShasCount,
+                ...(flowIssues.size ? { flowIssues: [...flowIssues] } : {})
               }
             };
           }
@@ -1621,12 +1715,26 @@
     let markdown = '';
     const commitLinks = [];
     let flowDiagram = null;
+    const flowIssues = new Set(doc?.meta?.flowIssues);
+    let hasTextFlow = false;
     function appendLine(line) {
       if (markdown) markdown += '\n';
       markdown += neutralizeMermaidFences(line);
     }
 
-    if (language === 'en') {
+    if (stats.singleCommit) {
+      const text = language === 'en'
+        ? ['Commit analysis', 'Parent', 'First parent', 'Initial commit (empty tree)', 'Files changed']
+        : language === 'zh-TW'
+          ? ['提交分析', '父提交', '第一父提交', '首次提交（空樹）', '變更檔案']
+          : ['提交分析', '父提交', '第一父提交', '首次提交（空树）', '变更文件'];
+      const [title, parent, firstParent, root, files] = text;
+      const basis = stats.singleCommit.parentCount === 0 ? root
+        : `${stats.singleCommit.parentCount > 1 ? firstParent : parent} \`${base.slice(0, 7)}\``;
+      appendLine(`# ${title} · ${owner}/${repo} @ ${head.slice(0, 7)}`);
+      appendLine('');
+      appendLine(`> ${basis} · ${files} \`${stats.listedFiles}\` (\`+${stats.totalAdditions}\` / \`-${stats.totalDeletions}\`)`);
+    } else if (language === 'en') {
       appendLine(`# Changelog: ${owner}/${repo} (${base} -> ${head})`);
       appendLine('');
       appendLine(
@@ -1695,13 +1803,16 @@
             }
             markdown += language === 'en' ? ')' : '）';
           }
-          if (!isStreaming && !flowDiagram && item.flow && commitLinks.length > previousLinkCount) {
-            const flow = normalizeFlowDiagram(item.flow);
+          if (!isStreaming && !flowDiagram && item.flow) {
+            const hasCitation = commitLinks.length > previousLinkCount;
+            if (!hasCitation) flowIssues.add('citation');
+            const flow = hasCitation && normalizeFlowDiagram(item.flow, flowIssues);
             if (flow) {
               const candidate = { ...flow, language, citation: commitLinks[previousLinkCount] };
               // A plain explanation travels with the image even in readers without Mermaid support.
               appendLine('');
               appendLine(flowDescription(candidate));
+              hasTextFlow = true;
               const block = flowMarkdownBlock(candidate);
               if (block) {
                 appendLine('');
@@ -1722,7 +1833,7 @@
           : language === 'zh-TW'
             ? '_本次對比未擷取到可歸類的有效變更項目。_'
             : '_本次对比未提取到可归类的有效变更条目。_');
-      } else if (!isStreaming && renderedItems === 0) {
+      } else if (!isStreaming && renderedItems === 0 && !(stats.singleCommit && stats.listedFiles === 0)) {
         appendLine('');
         appendLine(language === 'en'
           ? '_No specific category entries were extracted by the model (click "Regenerate" or try another model in Settings)._'
@@ -1790,7 +1901,20 @@
           : `> 数据范围说明：${scopeParts.join('；')}。`);
     }
 
-    return { markdown, commitLinks, flowDiagram };
+    let flowDiagnostic = '可用变更条目中没有提供流程图字段 flow。';
+    if (isStreaming) {
+      flowDiagnostic = '流程图将在生成结束后校验。';
+    } else if (flowDiagram) {
+      flowDiagnostic = '流程图已生成，提交引用已核对。';
+    } else if (!doc?.isStructured) {
+      flowDiagnostic = '流程图已跳过，模型响应未能解析为结构化变更日志。';
+    } else if (hasTextFlow) {
+      flowDiagnostic = '流程图标签无法安全导出为 Mermaid，已保留文字步骤。';
+    } else if (flowIssues.size) {
+      const reasons = Object.entries(FLOW_ISSUES).filter(([key]) => flowIssues.has(key)).map(([, reason]) => reason);
+      if (reasons.length) flowDiagnostic = '流程图校验未通过：' + reasons.join('；') + '。';
+    }
+    return { markdown, commitLinks, flowDiagram, flowDiagnostic };
   }
 
   function compileCanonicalChangelog(doc, context, options) {
@@ -2403,7 +2527,7 @@
       `${providerType}|${endpoint}|${model}`,
       String(maxPatchChars),
       hashString(customPrompt)
-    ].concat(options.allCommits ? ['all-commits'] : []).join('::');
+    ].concat(options.singleCommit ? ['single-commit'] : options.allCommits ? ['all-commits'] : []).join('::');
   }
 
   function isCacheEntryFresh(entry, now = Date.now()) {
@@ -2917,6 +3041,97 @@
     container.appendChild(fragment);
   }
 
+  function createStrandsOrb() {
+    function svgElement(tag, attributes, children = []) {
+      const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
+      for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
+      element.append(...children);
+      return element;
+    }
+    function gradient(tag, attributes, stops) {
+      return svgElement(tag, attributes, stops.map(([offset, color, opacity = 1]) =>
+        svgElement('stop', { offset, 'stop-color': color, 'stop-opacity': opacity })));
+    }
+    const path = (d, fill) => svgElement('path', { d, fill });
+    const disc = { cx: 50, cy: 50, r: 49 };
+    const defs = svgElement('defs', {}, [
+      svgElement('clipPath', { id: 'orb-disc' }, [svgElement('circle', disc)]),
+      svgElement('filter', { id: 'orb-frost', x: '-15%', y: '-60%', width: '130%', height: '220%' }, [
+        svgElement('feGaussianBlur', { stdDeviation: 1.05 })
+      ]),
+      gradient('radialGradient', { id: 'orb-glass', cx: '.43', cy: '.36', r: '.66' }, [
+        [0, 'var(--glass-center)'], ['77%', 'var(--glass-body)'],
+        ['94%', 'var(--glass-rim)'], [1, 'var(--glass-edge)']
+      ]),
+      gradient('linearGradient', { id: 'orb-warm', x2: '.1', y2: '1' }, [
+        [0, '#d95b56'], ['37%', '#dd6359'], ['72%', '#ffa24c', .93], [1, '#ffe0b3', .64]
+      ]),
+      gradient('linearGradient', { id: 'orb-cool', x2: '.85', y2: '.32' }, [
+        [0, '#193d9b'], ['18%', '#3569fa'], ['40%', '#93f1ff', .84],
+        ['62%', '#ffe0b3', .76], ['85%', '#588fff'], [1, '#3569fa', .30]
+      ]),
+      gradient('linearGradient', { id: 'orb-core' }, [
+        [0, '#ffa24c', .82], ['26%', '#ffe0b3'], ['48%', 'var(--strand-core)'],
+        ['70%', '#c0ddff', .95], [1, '#6a93ff', .40]
+      ]),
+      gradient('radialGradient', { id: 'orb-bloom' }, [
+        [0, 'var(--strand-core)', .95], ['38%', '#ffdbba', .78], ['73%', '#a2bffc', .3], [1, '#8eabf8', 0]
+      ])
+    ]);
+    const warm = svgElement('g', { class: 'strand-warm' }, [
+      path('M-7 49 C14 60 26 47 39 40 S62 33 76 44 Q88 52 107 47 C84 54 68 47 52 50 S12 60 -7 51Z', '#d95b565e'),
+      path('M-7 49 C15 59 24 47 40 40 S61 37 76 45 Q90 52 107 47 C85 55 71 48 54 52 S14 58 -7 51Z', 'url(#orb-warm)')
+    ]);
+    const cool = svgElement('g', { class: 'strand-cool' }, [
+      svgElement('ellipse', { cx: 49, cy: 55, rx: 50, ry: 9, fill: 'url(#orb-bloom)' }),
+      path('M-5 61 C14 43 27 61 41 60 S69 44 82 46 Q95 49 105 42 C91 56 81 48 68 55 S38 68 23 59 Q8 53 -5 65Z', 'url(#orb-cool)'),
+      path('M-6 60 C17 44 27 63 43 61 C62 59 71 46 86 47 Q97 47 105 43 C87 54 75 47 62 56 S29 65 19 58 Q8 53 -6 62Z', '#93f1ff5c')
+    ]);
+    const seam = svgElement('g', { class: 'strand-core' }, [
+      path('M-6 52 Q9 46 26 51 C47 57 54 49 71 49 S92 53 106 46 C89 58 72 50 56 54 S27 56 17 53 Q6 49 -6 56Z', 'url(#orb-core)')
+    ]);
+    return svgElement('svg', { class: 'strands-orb', viewBox: '0 0 100 100', 'aria-hidden': 'true', focusable: 'false' }, [
+      defs, svgElement('circle', { ...disc, fill: 'url(#orb-glass)' }),
+      svgElement('g', { 'clip-path': 'url(#orb-disc)' }, [
+        svgElement('g', { filter: 'url(#orb-frost)' }, [warm, cool, seam])
+      ]),
+      svgElement('path', { d: 'M5 35 A47 47 0 0 1 43 3 M96 62 A47 47 0 0 1 88 78',
+        stroke: 'var(--glass-glint)', opacity: .42, 'stroke-width': 1.1, fill: 'none', 'stroke-linecap': 'round' })
+    ]);
+  }
+
+  const STRANDS_CSS = `
+    .strands-orb {
+      --glass-center: #f7f8fb; --glass-body: #eaebf0;
+      --glass-rim: #d5d7dd; --glass-edge: #f1eff0;
+      --glass-glint: #fff; --strand-core: #ffedc6;
+    }
+    :host([data-theme="dark"]) .strands-orb {
+      --glass-center: #101015; --glass-body: #0a0b0e;
+      --glass-rim: #1d1e24; --glass-edge: #777781;
+      --glass-glint: #96959b; --strand-core: #fffff1;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      :host([data-generating]) .strands-orb g[class] { transform-origin: 50px 51px; }
+      :host([data-generating]) .strand-warm { animation: strand-warm 3.7s ease-in-out infinite alternate; }
+      :host([data-generating]) .strand-cool { animation: strand-cool 2.9s ease-in-out infinite alternate; }
+      :host([data-generating]) .strand-core { animation: strand-core 3.3s ease-in-out infinite alternate; }
+      :host([data-drawer-open]) .strands-orb g[class] { animation-play-state: paused; }
+      @keyframes strand-warm {
+        from { transform: translateX(-3px) rotate(-1deg) scale(1.06, 1.18); }
+        to { transform: translateX(5px) rotate(2deg) scale(1.1, .43); }
+      }
+      @keyframes strand-cool {
+        from { transform: translateX(2px) scale(1.03, 1.1); }
+        to { transform: translateX(-3px) scale(1.08, -.9); }
+      }
+      @keyframes strand-core {
+        from { transform: rotate(-1.5deg) scaleY(.8); }
+        to { transform: rotate(1.8deg) scaleY(1.18); }
+      }
+    }
+  `;
+
   const TRIGGER_CSS = `
     :host {
       display: inline-flex;
@@ -2962,6 +3177,12 @@
       .btn-trigger { transition: none; transform: none; }
     }
     .btn-trigger.floating {
+      --orb-size: 44px;
+      position: relative;
+      box-sizing: border-box;
+      min-inline-size: var(--orb-size);
+      max-inline-size: 12em;
+      overflow: hidden;
       height: 36px;
       padding: 0 14px;
       border-radius: 999px;
@@ -2969,6 +3190,41 @@
       font-size: 13px;
       font-weight: 500;
     }
+    .floating .trigger-caption {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex: none;
+    }
+    .floating .strands-orb {
+      pointer-events: none;
+      position: absolute;
+      inset-inline-end: -1px;
+      top: 50%;
+      width: var(--orb-size);
+      height: var(--orb-size);
+      opacity: 0;
+      transform: translateY(-50%) scale(.72);
+    }
+    :host([data-generating]) .floating {
+      max-inline-size: var(--orb-size);
+      height: var(--orb-size);
+      padding-inline: 0;
+      background: transparent;
+      border-color: transparent;
+      box-shadow: 0 2px 7px rgba(31, 35, 40, .18);
+    }
+    :host([data-generating]) .trigger-caption { opacity: 0; transform: translateX(8px); }
+    :host([data-generating]) .strands-orb { opacity: 1; transform: translateY(-50%) scale(1); }
+    .floating:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    @media (prefers-reduced-motion: no-preference) {
+      .btn-trigger.floating {
+        transition: max-inline-size .36s cubic-bezier(.22, 1, .36, 1), height .28s ease,
+          padding-inline .32s ease, box-shadow .28s ease, background-color .24s ease, border-color .24s ease;
+      }
+      .floating .strands-orb, .floating .trigger-caption { transition: opacity .2s ease, transform .28s ease; }
+    }
+    ${STRANDS_CSS}
     .spark { color: var(--accent); font-size: 13px; line-height: 1; }
     :host([data-theme="light"]) {
       --bg: var(--gh-btn-bg, #f6f8fa);
@@ -3258,6 +3514,15 @@
       gap: 6px;
       color: var(--fg-muted);
     }
+    .diagnostics > summary {
+      width: fit-content;
+      padding-block: 3px;
+      color: var(--fg-muted);
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .diagnostics > summary:hover { color: var(--fg); }
+    .diagnostics :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .ai-thinking-row {
       display: inline-flex;
       align-items: center;
@@ -3438,6 +3703,16 @@
       white-space: pre-wrap;
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 12.5px;
+    }
+    .diagnostic-output {
+      margin: 6px 0 8px;
+      padding: 8px 10px;
+      max-height: min(36vh, 18rem);
+      overflow: auto;
+      overflow-wrap: anywhere;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface-subtle);
     }
     .provider-item {
       display: flex;
@@ -3658,6 +3933,7 @@
       estimate: null,
       estimateGeneration: 0,
       repoSession: 0,
+      diagnosticLines: [],
       lastHref: '',
       lastTheme: ''
     };
@@ -3665,6 +3941,28 @@
     let drawerElements = null;
     let mountObserverTimer = null;
     const openMenus = new Set();
+
+    function syncDiagnosticLog(els = drawerElements) {
+      if (!els) return;
+      const lines = state.diagnosticLines;
+      els.diagnosticCopyBtn.disabled = els.diagnosticClearBtn.disabled = !lines.length;
+      if (els.diagnosticDetails.open || !lines.length) {
+        els.diagnosticOutput.textContent = lines.length ? lines.join('\n') : '暂无调试日志。';
+      }
+    }
+
+    // Callers provide fixed messages and counts only. API bodies and errors can contain private data.
+    function logDiagnostic(message) {
+      const lines = state.diagnosticLines;
+      if (lines.length >= 100) lines.shift();
+      lines.push(`[${new Date().toLocaleTimeString('en-GB')}] ${message}`);
+      syncDiagnosticLog();
+    }
+
+    function clearDiagnosticLog() {
+      state.diagnosticLines.length = 0;
+      syncDiagnosticLog();
+    }
 
     function syncThemeFromBrowser() {
       syncThemeAttributes();
@@ -4193,6 +4491,17 @@
       const allCommitsCheckbox = createEl('input', { type: 'checkbox' });
       const refsHint = createEl('div', { className: 'hint', text: '正在读取仓库 Tags 与分支...' });
       const statusBanner = createEl('div', { className: 'banner hidden' });
+      const diagnosticOutput = createEl('pre', {
+        className: 'raw-pre diagnostic-output', role: 'region', 'aria-label': '调试日志内容',
+        tabIndex: 0, text: '暂无调试日志。'
+      });
+      const diagnosticCopyBtn = createEl('button', { type: 'button', className: 'btn btn-sm', disabled: true, text: '复制日志' });
+      const diagnosticClearBtn = createEl('button', { type: 'button', className: 'btn btn-sm', disabled: true, text: '清空日志' });
+      const diagnosticDetails = createEl('details', { className: 'diagnostics' }, [
+        createEl('summary', { text: '调试日志' }),
+        diagnosticOutput,
+        createEl('div', { className: 'row' }, [diagnosticCopyBtn, diagnosticClearBtn])
+      ]);
       const statsBar = createEl('div', { className: 'stats-bar hidden' });
       const reportRangeHint = createEl('div', { className: 'banner warn hidden', role: 'status' });
       const modeRenderedBtn = createEl('button', { type: 'button', className: 'btn btn-sm', text: '渲染视图' });
@@ -4267,6 +4576,7 @@
           estimateHint
         ]),
         statusBanner,
+        diagnosticDetails,
         statsBar,
         createEl('div', { className: 'row-between' }, [
           createEl('div', { className: 'row' }, [modeRenderedBtn, modeRawBtn]),
@@ -4456,6 +4766,10 @@
         commitsOnlyCheckbox,
         allCommitsCheckbox,
         statusBanner,
+        diagnosticDetails,
+        diagnosticOutput,
+        diagnosticCopyBtn,
+        diagnosticClearBtn,
         statsBar,
         modeRenderedBtn,
         modeRawBtn,
@@ -4552,7 +4866,8 @@
       const report = state.lastRange;
       els.restoreReportBtn.classList.toggle('hidden', state.isGenerating || !state.recoverableReport);
       const canExport = Boolean(state.markdown && report && !state.isGenerating);
-      const notice = reportRangeWarning(report, state.repo?.repoFullName, els.baseInput.value, els.headInput.value);
+      const notice = reportRangeWarning(report, state.repo?.repoFullName, els.baseInput.value, els.headInput.value,
+        state.repo?.commitSha && !els.rangeEdited);
       els.copyBtn.disabled = !canExport;
       els.releaseCopyBtn.disabled = !canExport || Boolean(notice);
       els.releaseFlowOption.classList.toggle('hidden', !canExport || !state.stats?.flowDiagram);
@@ -4820,10 +5135,16 @@
     }
 
     function initializeRange(els, repo) {
-      const context = JSON.stringify([repo.repoFullName, repo.compareBase, repo.compareHead]);
+      const context = JSON.stringify([repo.repoFullName, repo.compareBase, repo.compareHead, repo.commitSha]);
       if (els.rangeContext === context) return;
       els.rangeContext = context;
       els.rangeEdited = false;
+      els.allCommitsCheckbox.disabled = Boolean(repo.commitSha);
+      els.baseInput.input.placeholder = repo.commitSha ? '自动使用第一父提交' : els.headInput.input.placeholder;
+      if (repo.commitSha) {
+        setCompareRange(els, '', repo.commitSha);
+        return;
+      }
       const saved = GM_getValue(rangeStorageKey(repo.repoFullName), null);
       const range = initialRepoRange(repo, saved);
       setCompareRange(els, range.base, range.head);
@@ -4833,10 +5154,10 @@
       return 'githubAiChangelogRangeV1:' + repoFullName.toLowerCase();
     }
 
-    function rememberSuccessfulRange(repoFullName, base, head, revision) {
+    function rememberSuccessfulRange(repoFullName, base, head, revision, singleCommit) {
       state.recoverableReport = null;
-      state.lastRange = { repoFullName, base, head, revision };
-      GM_setValue(rangeStorageKey(repoFullName), { base, head });
+      state.lastRange = { repoFullName, base, head, revision, singleCommit: Boolean(singleCommit) };
+      if (!singleCommit) GM_setValue(rangeStorageKey(repoFullName), { base, head });
     }
 
     function setGeneratingState(isGenerating) {
@@ -4845,6 +5166,7 @@
         state.recoverableReport = { range: state.lastRange, markdown: state.markdown, stats: state.stats };
       }
       state.isGenerating = isGenerating;
+      syncFloatingTrigger();
       els.generateBtn.disabled = isGenerating || !state.repo;
       els.latestTagBtn.disabled = isGenerating || !state.repo;
       els.regenerateBtn.classList.toggle('hidden', isGenerating || !state.markdown);
@@ -4859,14 +5181,23 @@
       const els = ensureDrawer();
       state.rangeLookup = null;
       const repoFullName = state.repo.repoFullName;
-      const base = els.baseInput.value.trim();
-      const head = els.headInput.value.trim();
+      const singleSha = !els.rangeEdited && state.repo.commitSha;
+      let base = els.baseInput.value.trim();
+      let head = els.headInput.value.trim();
 
-      if (!base || !head) {
+      const repoSession = state.repoSession;
+      const log = message => {
+        if (state.repoSession === repoSession) logDiagnostic(message);
+      };
+      const startedAt = Date.now();
+      log(estimateOnly ? '开始预估输入' : bypassCache ? '开始重新生成（跳过报告缓存）' : '开始生成变更日志');
+      if (!singleSha && (!base || !head)) {
+        log('范围检查失败：缺少 Base 或 Head');
         setBanner(els.statusBanner, '请同时填写 Base 与 Head（Commit SHA、Tag 或分支名）。', 'warn');
         return;
       }
       if (base === head) {
+        log('范围检查失败：Base 与 Head 相同');
         setBanner(els.statusBanner, 'Base 与 Head 不能相同，请选择两个不同的提交或标签。', 'warn');
         return;
       }
@@ -4875,6 +5206,7 @@
         (entry) => entry.id === state.settings.activeProviderId
       );
       if (!activeProvider && !estimateOnly) {
+        log('配置检查失败：尚未选择 AI 服务');
         setBanner(els.statusBanner, '请先在设置中至少配置一个 AI 服务。', 'warn');
         switchView('settings');
         openProviderEditor(null);
@@ -4882,25 +5214,24 @@
       }
 
       const commitsOnly = els.commitsOnlyCheckbox.checked;
-      const allCommits = els.allCommitsCheckbox.checked;
+      const allCommits = !singleSha && els.allCommitsCheckbox.checked;
       const { owner, repo } = state.repo;
       const { language, maxPatchChars, customPrompt } = state.settings;
       const browserLanguage = detectBrowserLanguage();
-      const promptOptions = { owner, repo, base, head, language, browserLanguage, maxPatchChars, customPrompt, commitsOnly };
-      const repoSession = state.repoSession;
       const snapshot = !estimateOnly && !bypassCache ? state.estimate : null;
       discardEstimate(els);
       const estimateGeneration = state.estimateGeneration;
       const cacheKey = estimateOnly ? '' : buildCacheKey(
         owner,
         repo,
-        base,
-        head,
+        singleSha ? '' : base,
+        singleSha || head,
         activeProvider.id,
         snapshot?.promptContext.grounding.localeCode ?? resolveOutputLanguage(language, browserLanguage).localeCode,
         commitsOnly,
         {
           provider: activeProvider,
+          singleCommit: Boolean(singleSha),
           allCommits,
           maxPatchChars,
           customPrompt
@@ -4911,15 +5242,29 @@
         ? loadCache()[cacheKey] ?? loadCache(LEGACY_TEXT_CACHE_STORE_NAME)[cacheKey] : null;
       const freshCache = isCacheEntryFresh(cachedEntry);
       const cachedRevision = readCachedRevision(cachedEntry);
+      const cachedCommit = cachedEntry?.stats?.singleCommit;
+      function useCommitRange(range) {
+        base = range.base;
+        head = range.head;
+        // Resolving a parent completes the selected range. A user edit while loading takes precedence.
+        if (!els.rangeEdited) {
+          els.baseInput.value = base;
+          els.headInput.value = head;
+          syncExportControls(els);
+        }
+      }
       function showCachedReport() {
         const restored = restoreCachedChangelog(cachedEntry);
+        log(cachedCommit && cachedEntry.stats.listedFiles === 0 ? '命中报告缓存，此提交没有文件变更'
+          : restored.flowDiagram ? '命中报告缓存，已恢复流程图'
+          : '命中报告缓存，报告无可恢复的流程图。可重新生成以记录模型输出的检查结果。');
         state.markdown = restored.markdown;
         state.stats = cachedEntry.stats ? {
           ...cachedEntry.stats,
           flowDiagram: restored.flowDiagram,
           commitLinks: restored.markdown === cachedEntry.markdown ? cachedEntry.stats.commitLinks : []
         } : null;
-        rememberSuccessfulRange(repoFullName, base, head, compareRevision(base, head) || cachedRevision);
+        rememberSuccessfulRange(repoFullName, base, head, compareRevision(base, head) || cachedRevision, singleSha);
         renderStats(els.statsBar, state.stats);
         updateOutputView();
         setBanner(
@@ -4928,9 +5273,18 @@
           'ok'
         );
       }
-      if (freshCache && compareRevision(base, head)) {
+      if (freshCache && singleSha && singleSha.length === 40 && cachedCommit?.head === singleSha
+        && (cachedCommit.base === '空树' || /^[a-f0-9]{40}$/.test(cachedCommit.base))) {
+        useCommitRange(cachedCommit);
         showCachedReport();
         return;
+      }
+      if (!singleSha && freshCache && compareRevision(base, head)) {
+        showCachedReport();
+        return;
+      }
+      if (!estimateOnly && !bypassCache) {
+        log(freshCache ? '找到报告缓存，正在核对版本' : cachedEntry ? '报告缓存已过期' : '未找到报告缓存');
       }
 
       state.isEstimating = estimateOnly;
@@ -4944,10 +5298,10 @@
       updateOutputView();
 
       let progressTimer = null;
-      let phaseText = `正在拉取 ${base}...${head} 的 GitHub 对比数据`;
+      let phaseText = singleSha ? '正在读取当前提交及其文件变更' : `正在拉取 ${base}...${head} 的 GitHub 对比数据`;
       let phaseKind = 'loading';
       let receivedChars = 0;
-      const startedAt = Date.now();
+      let stage = singleSha ? 'GitHub 提交详情' : 'GitHub 对比';
       const formatElapsed = () => {
         const totalSeconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
         const minutes = Math.floor(totalSeconds / 60);
@@ -4979,7 +5333,8 @@
       };
       progressTimer = setInterval(renderProgress, 1000);
       const staleCacheNote = cachedEntry?.markdown && !freshCache ? '本地缓存已过期，' : '';
-      setPhase(snapshot ? '正在使用本次预估的数据' : `${staleCacheNote}正在拉取 ${base}...${head} 的 GitHub 对比数据`);
+      setPhase(snapshot ? '正在使用本次预估的数据' : staleCacheNote + phaseText);
+      log(snapshot ? '复用本次预估的对比数据' : singleSha ? '正在读取当前提交的变更' : '正在读取 GitHub 对比数据');
 
       try {
         let revision = snapshot?.revision;
@@ -4991,12 +5346,21 @@
           state.activeRequest = request;
           const response = await request.promise;
           if (state.repoSession !== repoSession) throw new Error('仓库已切换');
+          log(`${stage} · HTTP ${Number(response.status)}`);
           if (response.status !== 304 && (response.status < 200 || response.status >= 300)) {
             throw new Error(formatGitHubError(response.status, response.responseText, response.responseHeaders));
           }
           return response;
         }
-        if (!snapshot) {
+        if (singleSha && !snapshot) {
+          const result = await loadSingleCommitComparison(owner, repo, singleSha, requestCompare);
+          if (state.repoSession !== repoSession) return;
+          useCommitRange(result);
+          compareData = result.compareData;
+          revision = compareRevision(base, head);
+          const parents = compareData.parentCount;
+          log(parents === 0 ? '首次提交：以空树为基准' : parents > 1 ? '合并提交：以第一父提交为基准' : '以当前提交的父提交为基准');
+        } else if (!snapshot) {
           const validationTag = freshCache && cachedRevision && cachedEntry.etag;
           const compareRes = await requestCompare(buildCompareApiUrl(owner, repo, base, head),
             validationTag ? { ...headers, 'If-None-Match': validationTag } : headers);
@@ -5011,15 +5375,18 @@
             priorReport.latestRevision = revision;
           }
           if (compareData.total_commits === 0 && !compareData.files?.length) {
+            log('对比结果为空');
             throw new Error(`${base} 与 ${head} 之间没有差异（total_commits = 0）。请检查起止顺序是否正确。`);
           }
           etag = /^etag:[ \t]*([^\r\n]+)/im.exec(compareRes.responseHeaders || '')?.[1].trim();
         }
-        if (freshCache && revision && cachedRevision === revision) {
+        if (freshCache && (singleSha ? cachedCommit?.base === base && cachedCommit?.head === head
+          : revision && cachedRevision === revision)) {
           showCachedReport();
           return;
         }
         if (allCommits && compareData && compareData.total_commits > compareData.commits?.length) {
+          stage = 'GitHub 提交分页';
           if (!revision) throw new Error('无法确定对比两端的提交 SHA，请重新选择范围后再补齐提交。');
           const [baseSha, headSha] = revision.split('...');
           const pinnedUrl = buildCompareApiUrl(owner, repo, baseSha, headSha);
@@ -5028,18 +5395,24 @@
             async url => JSON.parse((await requestCompare(url)).responseText),
             (received, total) => setPhase(`正在分页读取提交（${received}/${total}）`));
         }
-        const promptContext = snapshot?.promptContext || buildChangelogPromptContext(compareData, promptOptions);
+        stage = '输入预估';
+        const promptContext = snapshot?.promptContext || buildChangelogPromptContext(compareData, {
+          owner, repo, base, head, language, browserLanguage, maxPatchChars, customPrompt, commitsOnly
+        });
+        const stats = promptContext.stats;
+        const diffSummary = stats.commitsOnly ? '仅使用提交摘要'
+          : `采用 ${stats.includedPatchCount} 个 Diff（截短 ${stats.partiallyTruncatedPatchCount}，省略 ${stats.omittedPatchCount}）`;
+        log(`输入：提交 ${stats.returnedCommits}/${stats.totalCommits}，${stats.listedFiles} 个文件，${diffSummary}，约 ${stats.estimatedTokens} tokens`);
         if (estimateOnly) {
           if (estimateGeneration !== state.estimateGeneration) {
+            log('预估失效：范围或偏好已更改');
             setBanner(els.statusBanner, '范围或生成偏好已更改，请重新预估。', 'info');
             return;
           }
-          const stats = promptContext.stats;
-          const diffNote = stats.commitsOnly ? '仅使用提交摘要'
-            : `采用 ${stats.includedPatchCount} 个 Diff（截短 ${stats.partiallyTruncatedPatchCount}，省略 ${stats.omittedPatchCount}）`;
           const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
           state.estimate = { promptContext, revision, etag };
-          els.estimateHint.textContent = `${time} 预估 · ${base} → ${head} · 提交 ${stats.returnedCommits}/${stats.totalCommits} · 文件 ${stats.listedFiles}${stats.filesTruncated ? '（已达接口上限）' : ''} · ${diffNote} · 输入 ${stats.promptChars} 字符，粗估 ${stats.estimatedTokens} tokens。`;
+          els.estimateHint.textContent = `${time} 预估 · ${base} → ${head} · 提交 ${stats.returnedCommits}/${stats.totalCommits} · 文件 ${stats.listedFiles}${stats.filesTruncated ? '（已达接口上限）' : ''} · ${diffSummary} · 输入 ${stats.promptChars} 字符，粗估 ${stats.estimatedTokens} tokens。`;
+          log('预估完成');
           els.estimateHint.classList.remove('hidden');
           els.generateBtn.textContent = '按本次预估生成';
           setBanner(els.statusBanner, '');
@@ -5049,12 +5422,31 @@
         state.stats = promptContext.stats;
         renderStats(els.statsBar, promptContext.stats);
 
+        function saveReport(report) {
+          stage = '报告保存';
+          state.markdown = report.markdown;
+          state.stats = { ...stats, commitLinks: report.commitLinks, flowDiagram: report.flowDiagram };
+          rememberSuccessfulRange(repoFullName, base, head, revision, singleSha);
+          updateOutputView();
+          saveCacheEntry(cacheKey, { markdown: state.markdown, stats: state.stats, revision, etag });
+          log(`生成完成，用时 ${formatElapsed()}`);
+        }
+        if (singleSha && stats.listedFiles === 0) {
+          log('该提交没有文件变更，跳过 AI 请求');
+          const locale = promptContext.grounding.language;
+          const summary = locale === 'en' ? 'This commit has no file changes.'
+            : locale === 'zh-TW' ? '此提交沒有檔案變更。' : '该提交没有文件变更。';
+          saveReport(compileChangelogReport({ isStructured: true, summary }, promptContext));
+          setBanner(els.statusBanner, '该提交没有文件变更。', 'ok');
+          return;
+        }
+
         const warnings = [];
         if (promptContext.stats.commitsTruncated) {
           warnings.push(`Commit 数量 (${promptContext.stats.totalCommits}) 超过 GitHub Compare API 单次 250 条上限，仅能覆盖接口返回部分。`);
         }
         if (promptContext.stats.filesTruncated) {
-          warnings.push('变更文件清单达到 GitHub Compare API 的 300 项上限，可能还有其他文件。');
+          warnings.push(`变更文件清单达到 GitHub ${singleSha ? '提交详情接口的 3000' : 'Compare API 的 300'} 项上限，可能还有其他文件。`);
         }
         if (promptContext.stats.omittedPatchCount > 0 || promptContext.stats.partiallyTruncatedPatchCount > 0) {
           warnings.push(`已按字符预算裁剪 Diff（省略 ${promptContext.stats.omittedPatchCount} 个、截短 ${promptContext.stats.partiallyTruncatedPatchCount} 个）。`);
@@ -5065,6 +5457,8 @@
           setPhase(`正在通过 ${activeProvider.name} (${activeProvider.model}) 生成变更日志`);
         }
 
+        stage = 'AI 请求';
+        log(`调用 AI（${activeProvider.type === 'anthropic' ? 'Anthropic' : 'OpenAI 兼容'}协议）`);
         const aiRequestSpec = buildAiRequest(activeProvider, promptContext.systemPrompt, promptContext.userPrompt, {
           stream: true
         });
@@ -5131,26 +5525,24 @@
           rawAiOutput += finalChunk.textDelta;
         }
 
+        log(`AI 响应 · HTTP ${Number(aiRes.status)} · 正文 ${receivedChars} 字符`);
+        if (aiRes.status >= 200 && aiRes.status < 300) {
+          if (finalChunk.errorMessage || streamError) log('AI 响应包含错误');
+          else if (!receivedStop && !finalChunk.done) log('AI 响应缺少完成标记');
+        }
         validateAiCompletion(aiRes, activeProvider, finalChunk, streamError, receivedStop);
         if (!rawAiOutput.trim()) {
           throw new Error('AI 服务未返回有效文本内容，请检查模型名称与接口协议是否匹配。');
         }
 
+        stage = '报告解析';
         const validatedChangelog = parseAndValidateChangelog(rawAiOutput, promptContext.grounding);
         if (!validatedChangelog.isStructured) {
           warnings.push('模型未按 JSON 契约返回，已启用标准框架兜底排版。');
         }
         const report = compileChangelogReport(validatedChangelog, promptContext);
-        state.markdown = report.markdown;
-        state.stats = { ...promptContext.stats, commitLinks: report.commitLinks, flowDiagram: report.flowDiagram };
-        rememberSuccessfulRange(repoFullName, base, head, revision);
-        updateOutputView();
-
-        saveCacheEntry(cacheKey, { markdown: state.markdown, stats: state.stats, revision, etag });
-        if (progressTimer) {
-          clearInterval(progressTimer);
-          progressTimer = null;
-        }
+        log(report.flowDiagnostic);
+        saveReport(report);
         if (warnings.length > 0) {
           setBanner(els.statusBanner, `生成完成（提示：${warnings.join(' ')}）`, 'warn');
         } else {
@@ -5162,6 +5554,7 @@
           progressTimer = null;
         }
         if (state.repoSession !== repoSession) return;
+        log(`${stage}${err?.isAbort ? '已取消' : err?.isTimeout ? '超时' : err instanceof SyntaxError ? '失败：无法解析数据' : '失败'}`);
         if (err && err.isAbort) {
           setBanner(els.statusBanner, '已停止生成。', 'warn');
         } else {
@@ -5172,9 +5565,11 @@
           clearInterval(progressTimer);
           progressTimer = null;
         }
-        state.activeRequest = null;
-        state.isEstimating = false;
-        setGeneratingState(false);
+        if (state.repoSession === repoSession) {
+          state.activeRequest = null;
+          state.isEstimating = false;
+          setGeneratingState(false);
+        }
       }
     }
 
@@ -5340,6 +5735,9 @@
     }
 
     function bindDrawerEvents(els) {
+      syncDiagnosticLog(els);
+      els.diagnosticDetails.addEventListener('toggle', () => syncDiagnosticLog(els));
+      els.diagnosticClearBtn.addEventListener('click', clearDiagnosticLog);
       els.closeBtn.addEventListener('click', closeDrawer);
       els.shadow.addEventListener('click', (event) => {
         const insideMenu = event.composedPath().some(
@@ -5384,14 +5782,23 @@
         saveSettings(state.settings);
       });
 
-      els.swapRefsBtn.addEventListener('click', () => {
+      function useManualRange() {
+        if (!els.rangeEdited && state.repo?.commitSha && els.baseInput.value === '空树') {
+          els.baseInput.value = '';
+        }
         els.rangeEdited = true;
+        els.baseInput.input.placeholder = els.headInput.input.placeholder;
+        els.allCommitsCheckbox.disabled = false;
+      }
+
+      els.swapRefsBtn.addEventListener('click', () => {
+        useManualRange();
         setCompareRange(els, els.headInput.value, els.baseInput.value);
       });
 
       for (const picker of [els.baseInput, els.headInput]) {
         const onEdit = () => {
-          els.rangeEdited = true;
+          useManualRange();
           discardEstimate(els);
           syncExportControls(els);
         };
@@ -5417,8 +5824,8 @@
             setBanner(els.statusBanner, '已保留手动选择的范围。', 'info');
             return;
           }
+          useManualRange();
           setCompareRange(els, range.base, range.head);
-          els.rangeEdited = true;
           const note = range.fallback ? '未找到正式版，使用列表首个 Tag。' : '';
           setBanner(els.statusBanner, `${note}已填入 ${range.base} → ${range.head}。`, range.fallback ? 'warn' : 'info');
         } catch (err) {
@@ -5492,9 +5899,15 @@
       };
       const buildDownloadFilename = () => {
         const range = state.lastRange;
+        if (range.singleCommit) return `${sanitizeFilenamePart(range.repoFullName)}-commit-${range.head}.md`;
         return `${sanitizeFilenamePart(range.repoFullName)}-${sanitizeFilenamePart(range.base)}-to-${sanitizeFilenamePart(range.head)}.md`;
       };
 
+      els.diagnosticCopyBtn.addEventListener('click', () => {
+        if (state.diagnosticLines.length) {
+          void copyWithFeedback(els.diagnosticCopyBtn, state.diagnosticLines.join('\n'), '复制日志');
+        }
+      });
       els.copyBtn.addEventListener('click', () => {
         if (els.copyBtn.disabled) {
           return;
@@ -5622,7 +6035,7 @@
       return /^Page not found\b/i.test(title) || Boolean(document.querySelector('.error-404'));
     }
 
-    function openDrawer(initialTab = 'main') {
+    function openDrawer(initialTab = 'main', analyzePageCommit = false) {
       if (!document.body) {
         return;
       }
@@ -5633,6 +6046,9 @@
         els.repoBadge.textContent = state.repo.repoFullName;
         els.generateBtn.disabled = state.isGenerating;
         els.latestTagBtn.disabled = state.isGenerating;
+        if (analyzePageCommit && state.repo.commitSha && !state.isGenerating && els.rangeEdited) {
+          els.rangeContext = null;
+        }
         initializeRange(els, state.repo);
         if (!state.isGenerating && !state.markdown && !state.recoverableReport) {
           if (state.settings.providers.length === 0) {
@@ -5659,12 +6075,16 @@
       updateOutputView();
       if (!els.backdrop.open) {
         els.backdrop.showModal();
+        syncFloatingTrigger();
         void els.backdrop.offsetWidth;
         els.backdrop.classList.add('open');
         (initialTab === 'settings' ? els.newProviderBtn : els.baseInput.input).focus({ preventScroll: true });
       }
       if (state.repo) {
         fetchRepoRefs(false);
+        if (analyzePageCommit && state.repo.commitSha && !state.isGenerating) {
+          void runGenerate(false);
+        }
       }
     }
 
@@ -5674,7 +6094,25 @@
         resetProviderFeedback(drawerElements);
         drawerElements.backdrop.classList.remove('open');
         drawerElements.backdrop.close();
+        syncFloatingTrigger();
       }
+    }
+
+    function syncFloatingTrigger(host = document.getElementById(FLOATING_HOST_ID) || document.getElementById(TRIGGER_HOST_ID)) {
+      const button = host?.shadowRoot?.querySelector('button');
+      if (!button) return;
+      const generating = state.isGenerating && !state.isEstimating;
+      const caption = state.repo?.commitSha ? '分析当前提交' : 'AI Changelog';
+      const label = button.querySelector('.trigger-label');
+      if (label.textContent !== caption) label.textContent = caption;
+      if (host.id === FLOATING_HOST_ID) {
+        const dialog = drawerElements?.backdrop;
+        host.toggleAttribute('data-generating', generating);
+        host.toggleAttribute('data-drawer-open', Boolean(dialog?.open && dialog.isConnected));
+      }
+      button.setAttribute('aria-busy', String(generating));
+      button.setAttribute('aria-label', generating ? 'AI Changelog 正在生成，查看进度' : caption);
+      button.title = generating ? '正在生成变更日志，点击查看进度' : caption;
     }
 
     function createTriggerShadowButton(isFloating) {
@@ -5694,12 +6132,16 @@
       spark.className = 'spark';
       spark.textContent = '✦';
       const label = document.createElement('span');
-      label.textContent = 'AI Changelog';
-      button.appendChild(spark);
-      button.appendChild(label);
-      button.addEventListener('click', () => openDrawer('main'));
+      label.className = 'trigger-label';
+      if (isFloating) {
+        button.append(createEl('span', { className: 'trigger-caption' }, [spark, label]), createStrandsOrb());
+      } else {
+        button.append(spark, label);
+      }
+      button.addEventListener('click', () => openDrawer('main', true));
 
       shadow.appendChild(button);
+      syncFloatingTrigger(host);
       return host;
     }
 
@@ -5725,58 +6167,43 @@
         isNotFoundPage: detectNotFoundPage()
       });
 
-      if (!parsedRepo) {
-        if (state.repo) {
-          state.repoSession++;
-          discardEstimate(drawerElements);
-        }
-        state.recoverableReport = null;
-        if (state.activeRequest) {
-          state.activeRequest.abort();
-          state.activeRequest = null;
-        }
-        state.repo = null;
-        state.refsRequest = null;
-        if (drawerElements) {
-          drawerElements.latestTagBtn.disabled = true;
-          drawerElements.rangeContext = null;
-          syncExportControls(drawerElements);
-          drawerElements.baseInput.setRefs({});
-          drawerElements.headInput.setRefs({});
-        }
-        unmountTriggers();
-        return;
-      }
-
-      const repoChanged = !state.repo || state.repo.repoFullName !== parsedRepo.repoFullName;
+      const repoChanged = state.repo?.repoFullName !== parsedRepo?.repoFullName;
+      const commitChanged = state.repo?.commitSha !== parsedRepo?.commitSha;
       state.repo = parsedRepo;
-      if (drawerElements && !state.isGenerating) {
-        drawerElements.generateBtn.disabled = false;
-        drawerElements.latestTagBtn.disabled = false;
-      }
-
       if (repoChanged) {
-        state.repoSession++;
-        discardEstimate(drawerElements);
-        state.recoverableReport = null;
+        clearDiagnosticLog();
         state.refsRequest = null;
-        if (state.activeRequest) {
-          state.activeRequest.abort();
-          state.activeRequest = null;
-        }
         if (drawerElements) {
           drawerElements.baseInput.setRefs({});
           drawerElements.headInput.setRefs({});
           drawerElements.refreshRefsBtn.textContent = '刷新引用';
-          drawerElements.refsHint.textContent = '正在读取仓库引用…';
-          drawerElements.repoBadge.textContent = parsedRepo.repoFullName;
-          state.markdown = '';
-          state.stats = null;
-          state.lastRange = null;
+          drawerElements.refsHint.textContent = parsedRepo ? '正在读取仓库引用…' : '打开仓库页面后即可选择引用。';
+          drawerElements.repoBadge.textContent = parsedRepo?.repoFullName || '非仓库页面';
+        }
+      }
+      if (repoChanged || commitChanged) {
+        state.repoSession++;
+        state.activeRequest?.abort();
+        state.activeRequest = null;
+        state.isEstimating = false;
+        state.isGenerating = false;
+        discardEstimate(drawerElements);
+        state.recoverableReport = null;
+        state.markdown = '';
+        state.stats = null;
+        state.lastRange = null;
+        if (drawerElements) {
+          drawerElements.rangeContext = null;
           setBanner(drawerElements.statusBanner, '');
           renderStats(drawerElements.statsBar, null);
-          updateOutputView();
+          setGeneratingState(false);
         }
+      }
+
+      if (!parsedRepo) {
+        unmountTriggers();
+        state.lastHref = window.location.href;
+        return;
       }
 
       if (drawerElements) {
@@ -5821,6 +6248,7 @@
         }
       }
 
+      syncFloatingTrigger();
       syncThemeAttributes();
       state.lastHref = window.location.href;
     }
@@ -5882,6 +6310,7 @@
       resolveOutputLanguage,
       parseGitHubRepoUrl,
       buildCompareApiUrl,
+      loadSingleCommitComparison,
       completeCompareCommits,
       buildLatestReleaseApiUrl,
       resolveReleaseRange,

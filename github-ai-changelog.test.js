@@ -10,6 +10,7 @@ const {
   resolveOutputLanguage,
   parseGitHubRepoUrl,
   buildCompareApiUrl,
+  loadSingleCommitComparison,
   completeCompareCommits,
   buildRefsApiUrls,
   resolveReleaseRange,
@@ -18,6 +19,7 @@ const {
   loadRepoRefLists,
   initialRepoRange,
   reportMatchesRange,
+  reportRangeWarning,
   isNoiseFile,
   buildChangelogPromptContext,
   normalizeSectionKey,
@@ -100,6 +102,97 @@ test('parseGitHubRepoUrl detects repo pages, compare refs, and excludes non-repo
   assert.equal(parseGitHubRepoUrl('https://github.com/orgs/openai'), null);
   assert.equal(parseGitHubRepoUrl('https://gitlab.com/owner/repo'), null);
   assert.equal(parseGitHubRepoUrl('https://github.com/owner/repo', { isNotFoundPage: true }), null);
+});
+
+test('only single-commit detail routes provide a commit SHA', () => {
+  const root = 'https://github.com/acme/app/';
+  const sha = 'abcdef1234'.repeat(4);
+  for (const route of ['commit/' + sha, 'commit/' + sha.toUpperCase() + '?diff=split#files',
+    'pull/123/commits/' + sha + '/', 'pull/123/changes/' + sha]) {
+    assert.equal(parseGitHubRepoUrl(root + route).commitSha, sha);
+  }
+  assert.equal(parseGitHubRepoUrl(root + 'commit/abc1234').commitSha, 'abc1234');
+  for (const route of ['commits/' + sha, 'commit/main', 'commit/abc123', 'commit/' + sha + '1',
+    'commit/' + sha + '.diff', 'commit/' + sha + '.patch', 'commit/' + sha + '/checks',
+    'pull/123/commits', 'pull/123/changes', 'pull/123/changes/' + sha + '..' + sha,
+    'pull/main/commits/' + sha, 'compare/' + sha + '...' + sha]) {
+    assert.equal(Object.hasOwn(parseGitHubRepoUrl(root + route), 'commitSha'), false, route);
+  }
+});
+
+test('a single-commit report uses first-parent file changes and includes only the selected commit', async () => {
+  const head = 'a'.repeat(40);
+  const firstParent = { sha: 'b'.repeat(40) };
+  const files = [{ filename: 'file.js', additions: 1, deletions: 0, patch: '+new' }];
+  for (const parents of [[], [firstParent], [firstParent, { sha: 'c'.repeat(40) }]]) {
+    const { base, head: resolved, compareData } = await loadSingleCommitComparison('acme', 'app', head.slice(0, 7), async url => {
+      assert.equal(url, 'https://api.github.com/repos/acme/app/commits/aaaaaaa?per_page=100');
+      return { status: 200, responseText: JSON.stringify({ sha: head, commit: { message: 'A change' }, parents, files }) };
+    });
+    assert.equal(resolved, head);
+    assert.equal(base, parents.length ? firstParent.sha : '空树');
+    assert.equal(compareData.parentCount, parents.length);
+    assert.deepEqual(compareData.base_commit, parents[0]);
+    assert.equal(compareData.singleCommit, true);
+    assert.equal(compareData.filesTruncated, false);
+    assert.equal(compareData.total_commits, 1);
+    const context = buildChangelogPromptContext(compareData, { base, head });
+    assert.deepEqual(context.stats.singleCommit, { base, head, parentCount: parents.length });
+    assert.match(context.userPrompt, parents.length === 0 ? /empty tree/ : parents.length > 1 ? /first parent/ : /its parent/);
+    assert.deepEqual(context.grounding.validShas, [head]);
+    assert.match(context.userPrompt, /A change/);
+    assert.match(context.userPrompt, /\+new/);
+  }
+});
+
+test('single-commit file pagination pins requests, limits coverage, and rejects inconsistent pages', async () => {
+  const head = 'd'.repeat(40);
+  const entry = { sha: head, commit: { message: 'Many files' }, parents: [] };
+  const next = 'Link: <https://example.invalid/foreign>; rel="next"';
+  const read = request => loadSingleCommitComparison('acme', 'app', head.slice(0, 7), request);
+  const pageResponse = (data, headers) => ({ status: 200, responseText: JSON.stringify(data), responseHeaders: headers });
+  for (const total of [301, 3000]) {
+    let offset = 0;
+    const result = await read(async url => {
+      const page = offset / 100 + 1;
+      assert.equal(url, page === 1 ? 'https://api.github.com/repos/acme/app/commits/ddddddd?per_page=100'
+        : `https://api.github.com/repos/acme/app/commits/${head}?per_page=100&page=${page}`);
+      const size = Math.min(100, total - offset);
+      const files = Array.from({ length: size }, (_, index) => ({ filename: String(offset + index) }));
+      offset += size;
+      return pageResponse({ ...entry, files }, offset < total || total === 3000 ? next : '');
+    });
+    assert.equal(result.compareData.files.length, total);
+    assert.equal(result.compareData.filesTruncated, total === 3000);
+    const context = buildChangelogPromptContext(result.compareData, { base: result.base, head, commitsOnly: true });
+    assert.equal(context.stats.filesTruncated, total === 3000);
+    assert.equal(context.userPrompt.includes('Files capped by API: 3000'), total === 3000);
+  }
+  const first = { ...entry, files: [{ filename: 'file' }] };
+  for (const [second, reason] of [[{ ...first, sha: 'c'.repeat(40) }, /不匹配/], [first, /重复/], [{ ...first, files: null }, /清单/]]) {
+    let attempt = 0;
+    await assert.rejects(read(async () => ++attempt === 1 ? pageResponse(first, next) : pageResponse(second)), reason);
+  }
+  await assert.rejects(read(async () => pageResponse({ ...first, parents: null })), /父提交/);
+  await assert.rejects(read(async () => ({ status: 404, responseText: '{}' })), /未找到/);
+  const aborted = Object.assign(new Error('停止'), { isAbort: true });
+  let calls = 0;
+  await assert.rejects(read(async () => {
+    if (++calls === 1) return pageResponse(first, next);
+    throw aborted;
+  }), error => error === aborted);
+});
+
+test('a single commit and a range with the same endpoints have separate cache and export state', () => {
+  const base = 'a'.repeat(40);
+  const head = 'b'.repeat(40);
+  const args = ['acme', 'app', base, head, 'test', 'en', false];
+  const key = buildCacheKey(...args, { singleCommit: true });
+  assert.notEqual(key, buildCacheKey(...args));
+  assert.equal(key, buildCacheKey(...args, { singleCommit: true, allCommits: true }));
+  const report = { repoFullName: 'acme/app', base, head, singleCommit: true };
+  assert.equal(reportRangeWarning(report, report.repoFullName, base, head, true), '');
+  assert.match(reportRangeWarning(report, report.repoFullName, base, head), /分析方式/);
 });
 
 test('buildCompareApiUrl and buildRefsApiUrls encode slash-containing refs safely', () => {
@@ -218,7 +311,6 @@ test('initial range prioritizes explicit compare URLs over saved successful rang
 });
 
 test('Release export warns when either resolved ref moved and clears after a ref moves back', () => {
-  const { reportRangeWarning } = require('./github-ai-changelog.user.js');
   const base = 'a'.repeat(40);
   const head = 'b'.repeat(40);
   const next = 'c'.repeat(40);
@@ -1115,6 +1207,72 @@ test('a flow must cite a unique actual commit and a completed report admits at m
     const { systemPrompt } = buildChangelogPromptContext({}, { language });
     for (const kind of ['sequence', 'decision', 'beforeAfter']) assert.ok(systemPrompt.includes(kind));
   }
+});
+
+test('the primary prompt example produces a cited flow in each language and input mode', () => {
+  const { compileChangelogReport } = require('./github-ai-changelog.user.js');
+  const sha = '431abc0' + '1'.repeat(33);
+  const data = {
+    commits: [{ sha, commit: { message: 'Validate input before saving, then notify the user' } }],
+    files: [{ filename: 'save.js', patch: '+validate(); save(); notify();' }]
+  };
+  for (const language of ['zh-CN', 'zh-TW', 'en']) {
+    for (const commitsOnly of [true, false]) {
+      const context = buildChangelogPromptContext(data, { language, commitsOnly });
+      const example = JSON.parse(extractJsonObjectText(context.systemPrompt));
+      const candidates = Object.values(example.sections).flat().filter(entry => entry.flow);
+      const mode = `${language}, commitsOnly=${commitsOnly}`;
+      assert.equal(candidates.length, 1, mode);
+      const [entry] = candidates;
+      assert.ok(Array.isArray(entry.commits) && entry.commits.length > 0, mode);
+      entry.commits = [sha.slice(0, 7)];
+      const doc = parseAndValidateChangelog(JSON.stringify(example), context.grounding);
+      const { flowDiagram } = compileChangelogReport(doc, context);
+      assert.equal(flowDiagram?.citation.sha, sha, mode);
+      assert.deepEqual(flowDiagram.labels, entry.flow.labels, mode);
+      assert.match(context.userPrompt.trimEnd().split(/\n\s*\n/).at(-1), /\bflow\b/, mode);
+    }
+  }
+});
+
+test('flow diagnostics describe the actual disposition without exposing model text', () => {
+  const { compileChangelogReport } = require('./github-ai-changelog.user.js');
+  const sha = 'a'.repeat(40);
+  const grounding = { validShas: [sha] };
+  const privateText = 'private-model-text';
+  const baseEntry = { detail: privateText, commits: [sha] };
+  const labels = ['开始', privateText, '完成'];
+  const flow = { kind: 'sequence', labels };
+  const reportFor = (sections, extra = {}) => {
+    const response = JSON.stringify({ summary: privateText, sections, ...extra });
+    return compileChangelogReport(parseAndValidateChangelog(response, grounding), { grounding });
+  };
+  for (const [entry, expected] of [
+    [baseEntry, /没有提供流程图字段/],
+    [{ ...baseEntry, flow: { kind: privateText, labels } }, /流程类型无效/],
+    [{ ...baseEntry, flow: { kind: 'beforeAfter', labels } }, /节点数量与流程类型不符/],
+    [{ ...baseEntry, flow: { ...flow, labels: ['开始', ' ', privateText] } }, /节点标签须/],
+    [{ ...baseEntry, flow, commits: ['bbbbbbb'] }, /缺少能唯一匹配本次对比的提交引用/],
+    [{ ...baseEntry, flow: { ...flow, labels: ['开始', '<b>' + privateText, '完成'] } }, /已保留文字步骤/],
+    [{ flow, commits: [sha] }, /缺少变更说明/]
+  ]) {
+    const report = reportFor({ features: [entry] });
+    assert.equal(report.flowDiagram, null);
+    assert.match(report.flowDiagnostic, expected);
+    assert.ok(!report.flowDiagnostic.includes(privateText));
+    assert.ok(!report.markdown.includes(report.flowDiagnostic));
+  }
+  assert.match(reportFor({ features: [baseEntry] }, { flow }).flowDiagnostic, /须放在具体变更条目内/);
+  const invalid = { ...baseEntry, flow: { kind: '', labels }, commits: [] };
+  const nested = reportFor([{ category: 'fixes', items: [invalid, invalid] }]);
+  assert.match(nested.flowDiagnostic, /流程类型无效.*提交引用/);
+  assert.equal(nested.flowDiagnostic.match(/流程类型无效/g).length, 1);
+  const valid = reportFor({ features: [invalid, { ...baseEntry, flow }] });
+  assert.ok(valid.flowDiagram);
+  assert.match(valid.flowDiagnostic, /已生成/);
+  const fallback = compileChangelogReport(parseAndValidateChangelog(privateText));
+  assert.match(fallback.flowDiagnostic, /未能解析为结构化变更日志/);
+  assert.ok(!fallback.flowDiagnostic.includes(privateText));
 });
 
 test('the final flow, Release text, citations and restored report agree on the same Markdown', () => {
