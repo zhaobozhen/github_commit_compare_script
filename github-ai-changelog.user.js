@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub AI Changelog
 // @namespace    https://github.com/zhaobozhen/github_commit_compare_script
-// @version      0.2.9
+// @version      0.4.0
 // @description  在 GitHub 仓库页提供入口，对比任意两个 Commit 或 Tag 并通过自定义 AI 服务生成人类可读的变更日志
 // @author       zhaobozhen
 // @match        https://github.com/*
@@ -35,8 +35,9 @@
   'use strict';
 
   const PREFS_STORE_NAME = 'githubAiChangelogPrefsV1';
-  const CACHE_STORE_NAME = 'githubAiChangelogCacheV4';
+  const CACHE_STORE_NAME = 'githubAiChangelogCacheV6';
   const MAX_CACHE_ENTRIES = 20;
+  const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
   const DEFAULT_MAX_PATCH_CHARS = 36000;
   const TRIGGER_HOST_ID = 'gh-ai-changelog-trigger-host';
   const FLOATING_HOST_ID = 'gh-ai-changelog-floating-host';
@@ -385,6 +386,38 @@
     return `https://api.github.com/repos/${encOwner}/${encRepo}/compare/${encBase}...${encHead}`;
   }
 
+  function buildLatestReleaseApiUrl(owner, repo) {
+    const encOwner = encodeURIComponent(owner);
+    const encRepo = encodeURIComponent(repo);
+    return `https://api.github.com/repos/${encOwner}/${encRepo}/releases/latest`;
+  }
+
+  async function resolveReleaseRange(owner, repo, request) {
+    const repoUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+    const [metadata, release] = await Promise.all([
+      request(repoUrl),
+      request(buildLatestReleaseApiUrl(owner, repo))
+    ]);
+    function readJson(response) {
+      if (response.status !== 200) {
+        throw new Error(formatGitHubError(response.status, response.responseText, response.responseHeaders));
+      }
+      return JSON.parse(response.responseText);
+    }
+    const head = readJson(metadata)?.default_branch;
+    if (typeof head !== 'string' || !head.trim()) {
+      throw new Error('无法读取仓库默认分支，请手动选择 Head。');
+    }
+    const fallback = release.status === 404;
+    const base = fallback
+      ? readJson(await request(`${repoUrl}/tags?per_page=1`))?.[0]?.name
+      : readJson(release)?.tag_name;
+    if (typeof base !== 'string' || !base.trim()) {
+      throw new Error(fallback ? '仓库没有可用的 Release 或 Tag，请手动选择 Base。' : '无法读取正式版的 Tag，请手动选择 Base。');
+    }
+    return { base, head, fallback };
+  }
+
   function buildRefsApiUrls(owner, repo) {
     const encOwner = encodeURIComponent(owner);
     const encRepo = encodeURIComponent(repo);
@@ -418,6 +451,37 @@
     } catch (_err) {
       return null;
     }
+  }
+
+  async function loadRepoRefLists(previous, forceRefresh, loadKind) {
+    const next = { ...previous, errors: { ...previous?.errors } };
+    const retryFailed = Object.keys(next.errors).length > 0;
+    await Promise.all(['tags', 'branches'].map(async (kind) => {
+      if (Array.isArray(next[kind]) && !next.errors[kind] && (!forceRefresh || retryFailed)) return;
+      try {
+        next[kind] = await loadKind(kind);
+        delete next.errors[kind];
+      } catch (error) {
+        next.errors[kind] = error.message || '请求失败';
+      }
+    }));
+    return next;
+  }
+
+  function initialRepoRange(repo, saved) {
+    if (repo.compareBase || repo.compareHead) {
+      return { base: repo.compareBase || '', head: repo.compareHead || '' };
+    }
+    if (typeof saved?.base === 'string' && saved.base && typeof saved.head === 'string' && saved.head) {
+      return { base: saved.base, head: saved.head };
+    }
+    return { base: '', head: '' };
+  }
+
+  function reportMatchesRange(report, repoFullName, base, head) {
+    return Boolean(report && repoFullName
+      && report.repoFullName.toLowerCase() === repoFullName.toLowerCase()
+      && report.base === base.trim() && report.head === head.trim());
   }
 
   function isNoiseFile(filename) {
@@ -712,9 +776,14 @@
       userSections.push(`FINAL OUTPUT REMINDER: Return only valid JSON. Do not leave all sections empty. Write all "summary", "title", and "detail" values strictly in ${resolvedLanguage.aiLanguageName}, and do not list changed class names or file paths.`);
     }
 
+    const systemPrompt = systemLines.join('\n\n');
+    const userPrompt = userSections.join('\n\n');
+    const promptChars = systemPrompt.length + userPrompt.length;
+    const encoder = new TextEncoder();
+    const estimatedTokens = Math.ceil((encoder.encode(systemPrompt).length + encoder.encode(userPrompt).length) / 4);
     return {
-      systemPrompt: systemLines.join('\n\n'),
-      userPrompt: userSections.join('\n\n'),
+      systemPrompt,
+      userPrompt,
       grounding: {
         owner,
         repo,
@@ -725,6 +794,8 @@
         validShas: commits.map((commitEntry) => String(commitEntry.sha || '').toLowerCase()).filter(Boolean)
       },
       stats: {
+        promptChars,
+        estimatedTokens,
         totalCommits,
         returnedCommits: commits.length,
         commitsTruncated,
@@ -1353,6 +1424,58 @@
     return lines.join('\n');
   }
 
+  function extractReleaseNotes(markdownText) {
+    const source = String(markdownText || '').replace(/\r\n/g, '\n');
+    const lines = source.split('\n');
+    let start = 0;
+    while (start < lines.length && !lines[start].trim()) {
+      start += 1;
+    }
+    if (start < lines.length && /^#\s+/.test(lines[start])) {
+      start += 1;
+      while (start < lines.length && !lines[start].trim()) {
+        start += 1;
+      }
+    }
+    if (start < lines.length && /^>\s?/.test(lines[start])) {
+      while (start < lines.length && /^>\s?/.test(lines[start])) {
+        start += 1;
+      }
+      while (start < lines.length && !lines[start].trim()) {
+        start += 1;
+      }
+    }
+    if (start < lines.length && /^>\s*(?:Format Note|格式說明|格式说明)/i.test(lines[start])) {
+      while (start < lines.length && /^>\s?/.test(lines[start])) {
+        start += 1;
+      }
+      while (start < lines.length && !lines[start].trim()) {
+        start += 1;
+      }
+    }
+
+    let end = lines.length;
+    while (end > start && !lines[end - 1].trim()) {
+      end -= 1;
+    }
+    for (let index = end - 1; index >= start; index -= 1) {
+      if (lines[index].trim() !== '---') {
+        continue;
+      }
+      const tail = lines.slice(index + 1, end).filter((line) => line.trim());
+      if (tail.length > 0 && tail.every((line) => /^>\s?/.test(line))) {
+        end = index;
+        while (end > start && !lines[end - 1].trim()) {
+          end -= 1;
+        }
+        break;
+      }
+    }
+
+    const body = lines.slice(start, end).join('\n').trim();
+    return body || source.trim();
+  }
+
   function extractStreamingChangelogPreview(rawText, context = {}) {
     const stripped = String(rawText || '').replace(/^\s*```(?:json|markdown|md)?\s*/i, '');
     if (!stripped.trim()) {
@@ -1401,19 +1524,19 @@
       if (pathname.endsWith('/messages')) {
         return trimmed;
       }
-      if (/\/v\d+$/.test(pathname)) {
-        return `${trimmed}/messages`;
-      }
-      return `${trimmed}/v1/messages`;
+      parsed.pathname = pathname + (/\/v\d+$/.test(pathname) ? '/messages' : '/v1/messages');
+      return parsed.href;
     }
 
     if (pathname.endsWith('/chat/completions')) {
       return trimmed;
     }
     if (/\/(v\d+(?:beta\d*)?|beta|openai|openai\/v\d+)$/i.test(pathname)) {
-      return `${trimmed}/chat/completions`;
+      parsed.pathname = pathname + '/chat/completions';
+    } else {
+      parsed.pathname = pathname + '/v1/chat/completions';
     }
-    return `${trimmed}/v1/chat/completions`;
+    return parsed.href;
   }
 
   function isLocalOrPrivateEndpoint(endpointUrl) {
@@ -1447,32 +1570,50 @@
     };
   }
 
-  function buildAiRequest(rawProvider, systemPrompt, userPrompt, options = {}) {
-    const provider = normalizeProviderConfig(rawProvider);
+  function providerHeaders(provider) {
     if (!provider.endpoint) {
       throw new Error('AI 服务 Endpoint 不能为空');
     }
     if (!/^https?:\/\//i.test(provider.endpoint)) {
       throw new Error('AI 服务 Endpoint 必须以 http:// 或 https:// 开头');
     }
-    if (!provider.model) {
-      throw new Error('AI 模型名称不能为空');
-    }
     if (!provider.apiKey && !isLocalOrPrivateEndpoint(provider.endpoint)) {
       throw new Error('请填写 AI 服务的 API Key');
     }
 
+    const headers = {};
+    if (provider.type === 'anthropic') {
+      headers['anthropic-version'] = '2023-06-01';
+      if (provider.apiKey) headers['x-api-key'] = provider.apiKey;
+    } else if (provider.apiKey) {
+      headers.Authorization = `Bearer ${provider.apiKey}`;
+    }
+    return headers;
+  }
+
+  function buildModelsRequest(draft) {
+    const provider = normalizeProviderConfig(draft);
+    const headers = providerHeaders(provider);
+    const url = new URL(provider.endpoint);
+    url.pathname = url.pathname.replace(/\/(?:chat\/completions|messages)\/?$/, '/models');
+    if (provider.type === 'anthropic') url.searchParams.set('limit', '1000');
+    return { url: url.href, headers };
+  }
+
+  function modelIdsFromResponse(responseText) {
+    const rows = JSON.parse(responseText).data;
+    if (!Array.isArray(rows)) throw new Error('服务未返回有效的模型列表，可手动输入模型名称。');
+    return [...new Set(rows.map(row => row?.id).filter(id => typeof id === 'string' && id.trim()))];
+  }
+
+  function buildAiRequest(rawProvider, systemPrompt, userPrompt, options = {}) {
+    const provider = normalizeProviderConfig(rawProvider);
+    if (!provider.model) throw new Error('AI 模型名称不能为空');
+    const headers = { ...providerHeaders(provider), 'Content-Type': 'application/json' };
     const stream = options.stream !== false;
     const maxTokens = Number.isFinite(options.maxTokens) ? options.maxTokens : 4096;
 
     if (provider.type === 'anthropic') {
-      const headers = {
-        'Content-Type': 'application/json',
-        'anthropic-version': '2023-06-01'
-      };
-      if (provider.apiKey) {
-        headers['x-api-key'] = provider.apiKey;
-      }
       return {
         url: provider.endpoint,
         headers,
@@ -1484,13 +1625,6 @@
           messages: [{ role: 'user', content: userPrompt }]
         })
       };
-    }
-
-    const headers = {
-      'Content-Type': 'application/json'
-    };
-    if (provider.apiKey) {
-      headers.Authorization = `Bearer ${provider.apiKey}`;
     }
 
     const payload = {
@@ -1517,10 +1651,7 @@
       return { text: '', error: '' };
     }
     if (parsedJson.error) {
-      const errMsg = typeof parsedJson.error === 'string'
-        ? parsedJson.error
-        : parsedJson.error.message || JSON.stringify(parsedJson.error);
-      return { text: '', error: errMsg };
+      return { text: '', error: describeProviderError(parsedJson.error) };
     }
     if (providerType === 'anthropic') {
       if (Array.isArray(parsedJson.content)) {
@@ -1543,6 +1674,14 @@
     return { text: '', error: '' };
   }
 
+  function incompleteOutputReason(reason) {
+    if (['length', 'max_tokens', 'model_context_window_exceeded'].includes(reason)) {
+      return '模型输出达到长度上限，日志不完整。请缩小对比范围或切换模型后重试。';
+    }
+    if (['content_filter', 'refusal'].includes(reason)) return '服务中止了输出，日志不完整。';
+    return '';
+  }
+
   function parseAiResponseChunk(providerType, rawText, previousCursor = 0, isFinal = false) {
     const source = typeof rawText === 'string' ? rawText : '';
     const cursor = Math.max(0, Math.min(previousCursor, source.length));
@@ -1560,15 +1699,15 @@
           textDelta: extracted.text,
           reasoningDelta: '',
           done: true,
-          errorMessage: extracted.error
+          errorMessage: extracted.error || incompleteOutputReason(parsed?.stop_reason || parsed?.choices?.[0]?.finish_reason)
         };
-      } catch (err) {
+      } catch {
         return {
           cursor: source.length,
           textDelta: '',
           reasoningDelta: '',
           done: true,
-          errorMessage: `AI 返回了无法解析的 JSON: ${err.message}`
+          errorMessage: 'AI 返回了无法解析的 JSON，请核对接口协议或重新生成。'
         };
       }
     }
@@ -1610,17 +1749,21 @@
       try {
         parsed = JSON.parse(payload);
       } catch (_err) {
+        errorMessage = '部分响应数据无法解析，日志不完整。请重新生成。';
+        continue;
+      }
+      if (!parsed || typeof parsed !== 'object') {
+        errorMessage = '服务返回了无效的响应数据，请检查接口协议。';
         continue;
       }
 
       if (parsed.error) {
-        errorMessage = typeof parsed.error === 'string'
-          ? parsed.error
-          : parsed.error.message || JSON.stringify(parsed.error);
+        errorMessage = describeProviderError(parsed.error);
         continue;
       }
 
       if (providerType === 'anthropic') {
+        errorMessage ||= incompleteOutputReason(parsed.delta?.stop_reason);
         if (parsed.type === 'content_block_delta' && parsed.delta) {
           if (parsed.delta.type === 'text_delta' && typeof parsed.delta.text === 'string') {
             textDelta += parsed.delta.text;
@@ -1634,6 +1777,8 @@
       }
 
       const choice = Array.isArray(parsed.choices) ? parsed.choices[0] : null;
+      errorMessage ||= incompleteOutputReason(choice?.finish_reason);
+      if (choice?.finish_reason === 'stop') done = true;
       if (choice && choice.delta) {
         if (typeof choice.delta.content === 'string') {
           textDelta += choice.delta.content;
@@ -1650,7 +1795,7 @@
       cursor: endLimit,
       textDelta,
       reasoningDelta,
-      done: done || isFinal,
+      done,
       errorMessage
     };
   }
@@ -1803,8 +1948,61 @@
     return blocks;
   }
 
-  function buildCacheKey(owner, repo, base, head, providerId, language, commitsOnly) {
-    return [owner, repo, base.trim(), head.trim(), providerId, language, commitsOnly ? 'commits' : 'diff'].join('::');
+  function hashString(value) {
+    const text = String(value || '');
+    let hash = 0x811c9dc5;
+    for (let index = 0; index < text.length; index += 1) {
+      hash ^= text.charCodeAt(index);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash.toString(16).padStart(8, '0');
+  }
+
+  function buildCacheKey(owner, repo, base, head, providerId, language, commitsOnly, options = {}) {
+    const provider = options.provider || {};
+    const providerType = String(provider.type || options.providerType || '').trim();
+    const endpoint = String(provider.endpoint || options.endpoint || '').trim();
+    const model = String(provider.model || options.model || '').trim();
+    const maxPatchChars = Number.isFinite(Number(options.maxPatchChars))
+      ? Math.floor(Number(options.maxPatchChars))
+      : DEFAULT_MAX_PATCH_CHARS;
+    const customPrompt = String(options.customPrompt || '').trim();
+    return [
+      'v2',
+      owner,
+      repo,
+      base.trim(),
+      head.trim(),
+      providerId,
+      language,
+      commitsOnly ? 'commits' : 'diff',
+      `${providerType}|${endpoint}|${model}`,
+      String(maxPatchChars),
+      hashString(customPrompt)
+    ].join('::');
+  }
+
+  function isCacheEntryFresh(entry, now = Date.now()) {
+    if (!entry || !entry.markdown || !Number.isFinite(Number(entry.updatedAt))) {
+      return false;
+    }
+    return Number(now) - Number(entry.updatedAt) < CACHE_TTL_MS;
+  }
+
+  function formatCacheAge(updatedAt, now = Date.now()) {
+    const age = Number(now) - Number(updatedAt);
+    if (!Number.isFinite(age) || age < 0) {
+      return '刚刚';
+    }
+    const minutes = Math.floor(age / 60000);
+    if (minutes < 1) {
+      return '刚刚';
+    }
+    if (minutes < 60) {
+      return `${minutes} 分钟前`;
+    }
+    const hours = Math.floor(minutes / 60);
+    return `${hours} 小时前`;
   }
 
   function pruneCacheEntries(cacheMap, maxEntries = MAX_CACHE_ENTRIES) {
@@ -1864,6 +2062,93 @@
       return `对比参数无效 (HTTP 422)${apiMessage ? `: ${apiMessage}` : ''}`;
     }
     return `GitHub API 请求失败 (HTTP ${status})${apiMessage ? `: ${apiMessage}` : ''}`;
+  }
+
+  function describeProviderError(error) {
+    if (typeof error === 'string') return error.trim();
+    const fields = [error?.message, error?.code, error?.type].filter(value => typeof value === 'string' && value.trim());
+    return [...new Set(fields)].join(' · ') || '服务返回了错误。';
+  }
+
+  function extractAiErrorMessage(responseText) {
+    const raw = String(responseText || '').trim();
+    if (!raw.startsWith('{')) {
+      return '';
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed?.error) return describeProviderError(parsed.error);
+      if (parsed && typeof parsed.message === 'string') {
+        return parsed.message.trim();
+      }
+    } catch {
+      return '';
+    }
+    return '';
+  }
+
+  function formatAiError(status, responseText, provider = {}, streamErrorMessage = '') {
+    const raw = String(responseText || '').trimStart();
+    const isHtml = /^<(?:!doctype\s+html|html|head|body)\b/i.test(raw);
+    const isPlainHttpError = status >= 400 && !/^(?:[\[{<:]|(?:data|event|id|retry):)/.test(raw);
+    const providerError = status >= 400 || !streamErrorMessage ? extractAiErrorMessage(raw) : '';
+    const message = String(streamErrorMessage || providerError).trim();
+    const haystack = [message, providerError, isPlainHttpError ? raw.slice(0, 2000) : ''].join(' ').toLowerCase();
+    const providerName = String(provider.name || 'AI 服务').trim();
+    const model = String(provider.model || '').trim();
+    const modelLabel = model ? `模型 "${model}"` : '当前模型';
+    const prefix = `[${providerName}] `;
+    const detail = message ? `：${message}` : '';
+    const httpLabel = status >= 400 ? `（HTTP ${status}）` : '';
+
+    if (status === 402 || /payment required|insufficient[ _-](?:credit|quota|balance)|billing_hard_limit|余额不足/.test(haystack)) {
+      return `${prefix}账号额度不足或需要付费${httpLabel}，请检查服务商账单与额度。`;
+    }
+
+    if (status === 401 || /(?:invalid|incorrect|missing).{0,20}(?:api key|token)|unauthorized|authentication failed/.test(haystack)) {
+      return `${prefix}API Key 无效或没有权限，请在设置中重新填写 Key。`;
+    }
+    if (status === 403) {
+      if (/quota|billing|balance|insufficient_quota|额度|余额/.test(haystack)) {
+        return `${prefix}账号额度不足或未开通计费，请检查服务商后台。`;
+      }
+      return `${prefix}请求被拒绝（HTTP 403）${detail}，请确认 Key 权限或服务商策略。`;
+    }
+    if (status === 404 || /(?:model|engine).{0,40}(?:not found|not exist|does not exist|unknown)|no such model|invalid model/.test(haystack)) {
+      return `${prefix}找不到 ${modelLabel} 或接口地址，请核对模型名与 Endpoint。`;
+    }
+    if (status === 429 || /rate limit|too many requests|quota|限流|请求过多|额度/.test(haystack)) {
+      return `${prefix}触发限流或额度用尽，请稍后重试，或在设置中切换服务/模型。`;
+    }
+    if (status === 413 || /request (?:entity|body) too large|payload too large/.test(haystack)) {
+      return `${prefix}请求体过大。可在设置中降低「Diff 字符预算」，或勾选「仅基于 Commit 摘要」。`;
+    }
+    if (/context.{0,30}(?:length|window|token)|maximum context|too many tokens|reduce the length|prompt.{0,20}too long|input.{0,20}too long|token.{0,20}(?:limit|maximum|exceed)|上下文/.test(haystack)) {
+      return `${prefix}输入超过${modelLabel}的上下文上限。可在设置中降低「Diff 字符预算」，或勾选「仅基于 Commit 摘要」。`;
+    }
+    if (isHtml) {
+      return `${prefix}接口返回了 HTML 页面而不是 AI 响应，通常是 Endpoint 写错、代理拦截或需要先登录。`;
+    }
+    if (status === 400) {
+      return `${prefix}请求参数被拒绝（HTTP 400）${detail}，请核对模型名、接口协议与请求格式。`;
+    }
+    if (status >= 500) {
+      return `${prefix}服务端错误（HTTP ${status}）${detail}，请稍后重试或切换服务。`;
+    }
+    if (message) {
+      return `${prefix}${message}`;
+    }
+    return `${prefix}请求失败（HTTP ${status}）`;
+  }
+
+  function validateAiCompletion(response, provider, finalChunk, streamError, receivedStop) {
+    const errorMessage = finalChunk.errorMessage || streamError;
+    if (response.status < 200 || response.status >= 300 || errorMessage) {
+      throw new Error(formatAiError(response.status, response.responseText, provider, errorMessage));
+    }
+    if (!receivedStop && !finalChunk.done) {
+      throw new Error(formatAiError(response.status, response.responseText, provider, '响应提前结束，未收到完成标记。请重新生成。'));
+    }
   }
 
   function createDefaultSettings() {
@@ -2261,6 +2546,15 @@
     .backdrop {
       position: fixed;
       inset: 0;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      width: 100%;
+      height: 100%;
+      max-width: none;
+      max-height: none;
+      color: inherit;
+      font: inherit;
       z-index: 2147483640;
       background: rgba(0, 0, 0, 0.45);
       display: flex;
@@ -2276,6 +2570,13 @@
       pointer-events: auto;
       transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
     }
+    .backdrop:not([open]) { display: none; }
+    @supports (transition-behavior: allow-discrete) {
+      .backdrop:not([open]) {
+        transition: opacity 180ms ease, visibility 0s linear 180ms, display 180ms allow-discrete, overlay 180ms allow-discrete;
+      }
+    }
+    .backdrop::backdrop { background: transparent; }
     .drawer {
       width: min(760px, 100vw);
       height: 100vh;
@@ -2297,7 +2598,7 @@
       transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease;
     }
     @media (prefers-reduced-motion: reduce) {
-      .backdrop, .drawer { transition: none !important; transform: none !important; }
+      .backdrop, .backdrop:not([open]), .drawer { transition: none !important; transform: none !important; }
     }
     .header {
       display: flex;
@@ -2328,6 +2629,11 @@
     }
     .header-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
     .provider-select { width: auto; min-width: 132px; max-width: 190px; }
+    @media (max-width: 480px) {
+      .header { flex-direction: column; align-items: stretch; gap: 8px; padding: 10px 14px; }
+      .header-actions .provider-select { flex: 1; min-width: 0; max-width: none; }
+      .header-actions .gh-overlay.align-right { left: 0; right: auto; }
+    }
     .body {
       flex: 1;
       overflow-y: auto;
@@ -2794,13 +3100,17 @@
       repo: null,
       settings: loadSettings(),
       refsByRepo: new Map(),
+      refsRequest: null,
       viewMode: 'main',
       outputMode: 'rendered',
       editingProviderId: null,
       markdown: '',
       stats: null,
       isGenerating: false,
+      isEstimating: false,
       activeRequest: null,
+      lastRange: null,
+      rangeLookup: null,
       lastHref: '',
       lastTheme: ''
     };
@@ -2977,6 +3287,7 @@
             syncLabel();
             renderItems();
             controller.close();
+            triggerBtn.focus();
             if (changed) {
               for (const listener of changeListeners) {
                 listener();
@@ -3057,7 +3368,7 @@
     }
 
     function createRefPicker(config = {}) {
-      let refsData = { tags: [], branches: [] };
+      let refsData = { tags: [], branches: [], errors: {} };
       let activeTab = 'tags';
 
       const wrap = createEl('div', { className: 'gh-menu-wrap' });
@@ -3102,8 +3413,8 @@
       wrap.appendChild(overlay);
 
       function syncTabs() {
-        tagsTabBtn.textContent = `Tags (${refsData.tags.length})`;
-        branchesTabBtn.textContent = `Branches (${refsData.branches.length})`;
+        tagsTabBtn.textContent = `Tags (${refsData.errors.tags && !refsData.tags.length ? '—' : refsData.tags.length})`;
+        branchesTabBtn.textContent = `Branches (${refsData.errors.branches && !refsData.branches.length ? '—' : refsData.branches.length})`;
         tagsTabBtn.classList.toggle('is-active', activeTab === 'tags');
         branchesTabBtn.classList.toggle('is-active', activeTab === 'branches');
         allTabBtn.classList.toggle('is-active', activeTab === 'all');
@@ -3160,7 +3471,9 @@
           rowBtn.addEventListener('click', (event) => {
             event.stopPropagation();
             inputEl.value = item.name;
+            inputEl.dispatchEvent(new Event('change'));
             controller.close();
+            inputEl.focus();
           });
           listEl.appendChild(rowBtn);
         }
@@ -3191,7 +3504,8 @@
         setRefs(nextRefs) {
           refsData = {
             tags: Array.isArray(nextRefs && nextRefs.tags) ? nextRefs.tags : [],
-            branches: Array.isArray(nextRefs && nextRefs.branches) ? nextRefs.branches : []
+            branches: Array.isArray(nextRefs && nextRefs.branches) ? nextRefs.branches : [],
+            errors: nextRefs?.errors || {}
           };
           if (refsData.tags.length > 0 && activeTab === 'branches' && refsData.branches.length === 0) {
             activeTab = 'tags';
@@ -3315,16 +3629,39 @@
         alignRight: true
       });
       const generateBtn = createEl('button', { type: 'button', className: 'btn btn-primary', text: '生成变更日志' });
+      const estimateBtn = createEl('button', { type: 'button', className: 'btn btn-sm', text: '预估输入', title: '根据 GitHub 对比数据预估输入大小' });
       const regenerateBtn = createEl('button', { type: 'button', className: 'btn hidden', text: '重新生成' });
       const abortBtn = createEl('button', { type: 'button', className: 'btn btn-danger hidden', text: '停止生成' });
-      const refreshRefsBtn = createEl('button', { type: 'button', className: 'btn btn-sm', text: '刷新 Tags' });
+      const latestTagBtn = createEl('button', {
+        type: 'button',
+        className: 'btn btn-sm',
+        disabled: true,
+        title: '使用 GitHub 最新正式版的 Tag；没有正式版时使用列表首个 Tag',
+        text: '最新正式版 → 默认分支'
+      });
+      const refreshRefsBtn = createEl('button', { type: 'button', className: 'btn btn-sm', text: '刷新引用' });
       const commitsOnlyCheckbox = createEl('input', { type: 'checkbox' });
       const refsHint = createEl('div', { className: 'hint', text: '正在读取仓库 Tags 与分支...' });
       const statusBanner = createEl('div', { className: 'banner hidden' });
       const statsBar = createEl('div', { className: 'stats-bar hidden' });
+      const reportRangeHint = createEl('div', { className: 'banner warn hidden', role: 'status' });
       const modeRenderedBtn = createEl('button', { type: 'button', className: 'btn btn-sm', text: '渲染视图' });
       const modeRawBtn = createEl('button', { type: 'button', className: 'btn btn-sm', text: 'Markdown 原文' });
       const copyBtn = createEl('button', { type: 'button', className: 'btn btn-sm', disabled: true, text: '复制 Markdown' });
+      const releaseCopyBtn = createEl('button', {
+        type: 'button',
+        className: 'btn btn-sm',
+        disabled: true,
+        title: '去掉标题、范围引用和 Scope Note，适合直接粘贴到 GitHub Release',
+        text: '复制 Release 正文'
+      });
+      const downloadBtn = createEl('button', {
+        type: 'button',
+        className: 'btn btn-sm',
+        disabled: true,
+        title: '下载完整 Markdown 报告',
+        text: '下载 .md'
+      });
       const emptyState = createEl('div', {
         className: 'empty-state',
         text: '选择两个 Commit、Tag 或分支后点击「生成变更日志」。'
@@ -3362,7 +3699,7 @@
             ])
           ]),
           createEl('div', { className: 'row-between mt-10' }, [
-            createEl('div', { className: 'row' }, [generateBtn, regenerateBtn, abortBtn, refreshRefsBtn]),
+            createEl('div', { className: 'row' }, [generateBtn, regenerateBtn, abortBtn, estimateBtn, latestTagBtn, refreshRefsBtn]),
             createEl('label', { className: 'checkbox-label' }, [
               commitsOnlyCheckbox,
               '仅基于 Commit 摘要（跳过 Diff）'
@@ -3374,8 +3711,9 @@
         statsBar,
         createEl('div', { className: 'row-between' }, [
           createEl('div', { className: 'row' }, [modeRenderedBtn, modeRawBtn]),
-          copyBtn
+          createEl('div', { className: 'row' }, [copyBtn, releaseCopyBtn, downloadBtn])
         ]),
+        reportRangeHint,
         createEl('div', { className: 'output-box' }, [emptyState, thinkingState, renderedOutput, rawOutput])
       ]);
 
@@ -3402,6 +3740,8 @@
         id: 'prov-model',
         placeholder: 'gpt-4o-mini / deepseek-chat'
       });
+      const loadModelsBtn = createEl('button', { type: 'button', className: 'btn btn-sm', text: '读取模型' });
+      const modelSelect = createEl('select', { className: 'hidden', 'aria-label': '可用模型' });
       const provKey = createEl('input', {
         type: 'text',
         id: 'prov-key',
@@ -3436,7 +3776,11 @@
           createEl('div', {}, [createEl('label', { htmlFor: 'prov-name', text: '服务名称' }), provName]),
           createEl('div', {}, [createEl('label', { htmlFor: 'prov-type', text: '协议类型' }), provType.element]),
           createEl('div', {}, [createEl('label', { htmlFor: 'prov-endpoint', text: 'API Endpoint' }), provEndpoint]),
-          createEl('div', {}, [createEl('label', { htmlFor: 'prov-model', text: '模型名称' }), provModel])
+          createEl('div', {}, [
+            createEl('label', { htmlFor: 'prov-model', text: '模型名称' }),
+            createEl('div', { className: 'secret-row' }, [provModel, loadModelsBtn]),
+            modelSelect
+          ])
         ]),
         createEl('div', { className: 'mt-8' }, [
           createEl('label', { htmlFor: 'prov-key', text: 'API Key' }),
@@ -3508,8 +3852,8 @@
         ])
       ]);
 
-      const backdrop = createEl('div', { className: 'backdrop' }, [
-        createEl('aside', { className: 'drawer', role: 'dialog', 'aria-label': 'GitHub AI Changelog' }, [
+      const backdrop = createEl('dialog', { className: 'backdrop', 'aria-modal': 'true', 'aria-label': 'GitHub AI Changelog' }, [
+        createEl('div', { className: 'drawer' }, [
           createEl('div', { className: 'header' }, [
             createEl('div', { className: 'title-wrap' }, [
               createEl('h2', { className: 'title', text: '✦ AI 变更日志' }),
@@ -3543,8 +3887,10 @@
         swapRefsBtn,
         refsHint,
         generateBtn,
+        estimateBtn,
         regenerateBtn,
         abortBtn,
+        latestTagBtn,
         refreshRefsBtn,
         commitsOnlyCheckbox,
         statusBanner,
@@ -3552,6 +3898,9 @@
         modeRenderedBtn,
         modeRawBtn,
         copyBtn,
+        releaseCopyBtn,
+        reportRangeHint,
+        downloadBtn,
         emptyState,
         thinkingState,
         renderedOutput,
@@ -3564,6 +3913,8 @@
         provType,
         provEndpoint,
         provModel,
+        modelSelect,
+        loadModelsBtn,
         provKey,
         toggleProvKeyBtn,
         saveProviderBtn,
@@ -3585,6 +3936,7 @@
     }
 
     function setBanner(bannerEl, text, kind = 'info') {
+      bannerEl.setAttribute('aria-live', kind === 'loading' ? 'off' : 'polite');
       if (!text) {
         bannerEl.className = 'banner hidden';
         bannerEl.replaceChildren();
@@ -3622,6 +3974,7 @@
           ? '仅 Commit 模式'
           : `已纳入 ${stats.includedPatchCount} 个 Patch${stats.filteredNoiseCount ? ` · 已过滤 ${stats.filteredNoiseCount} 个噪声文件` : ''}`
       ];
+      if (Number.isFinite(stats.estimatedTokens)) pills.push(`输入 ${stats.promptChars} 字符 · 约 ${stats.estimatedTokens} tokens`);
       for (const label of pills) {
         const span = document.createElement('span');
         span.className = 'stat-pill';
@@ -3631,11 +3984,32 @@
       statsBar.classList.remove('hidden');
     }
 
+    function syncExportControls(els) {
+      const report = state.lastRange;
+      const canExport = Boolean(state.markdown && report && !state.isGenerating);
+      const sameRange = reportMatchesRange(report, state.repo?.repoFullName, els.baseInput.value, els.headInput.value);
+      els.copyBtn.disabled = !canExport;
+      els.releaseCopyBtn.disabled = !canExport || !sameRange;
+      els.downloadBtn.disabled = !canExport;
+      const notice = report && !sameRange
+        ? `当前显示的是 ${report.repoFullName}（${report.base} → ${report.head}）的报告。请为所选范围生成日志后再复制 Release 正文。`
+        : '';
+      if (els.reportRangeHint.textContent !== notice) els.reportRangeHint.textContent = notice;
+      els.reportRangeHint.classList.toggle('hidden', !notice);
+    }
+
+    function setCompareRange(els, base, head) {
+      els.baseInput.value = base;
+      els.headInput.value = head;
+      syncExportControls(els);
+    }
+
     function updateOutputView() {
       const els = ensureDrawer();
       const hasMarkdown = Boolean(state.markdown);
-      const showThinking = state.isGenerating && !hasMarkdown;
-      els.copyBtn.disabled = !hasMarkdown;
+      const showThinking = state.isGenerating && !state.isEstimating && !hasMarkdown;
+      els.estimateBtn.disabled = state.isGenerating || !state.repo;
+      syncExportControls(els);
       els.regenerateBtn.classList.toggle('hidden', !hasMarkdown || state.isGenerating);
       els.emptyState.classList.toggle('hidden', hasMarkdown || showThinking);
       els.thinkingState.classList.toggle('hidden', !showThinking);
@@ -3752,6 +4126,7 @@
 
     function openProviderEditor(existingProvider) {
       const els = ensureDrawer();
+      clearModelChoices(els);
       state.editingProviderId = existingProvider ? existingProvider.id : null;
       els.editorTitle.textContent = existingProvider ? '编辑 AI 服务' : '添加 AI 服务';
       els.provName.value = existingProvider ? existingProvider.name : '';
@@ -3761,7 +4136,6 @@
       els.provKey.value = existingProvider ? existingProvider.apiKey : '';
       els.provKey.classList.add('secret-masked');
       els.toggleProvKeyBtn.textContent = '显示';
-      setBanner(els.providerTestBanner, '');
       els.providerEditor.classList.remove('hidden');
     }
 
@@ -3790,6 +4164,8 @@
         if (state.settings.providers.length === 0) {
           openProviderEditor(null);
         }
+      } else {
+        resetProviderFeedback(els);
       }
     }
 
@@ -3806,115 +4182,102 @@
 
     async function fetchRepoRefs(forceRefresh = false) {
       const repo = state.repo;
-      if (!repo) {
-        return;
-      }
+      if (!repo) return;
       const els = ensureDrawer();
       const cached = state.refsByRepo.get(repo.repoFullName);
-      if (cached && !forceRefresh) {
+      const request = Symbol();
+      state.refsRequest = request;
+      if (cached && !forceRefresh && !Object.keys(cached.errors).length) {
         populateRefsDatalist(cached);
         return;
       }
-
-      els.refsHint.textContent = '正在读取仓库 Tags 与分支...';
-
-      try {
-        const webUrls = buildWebRefsUrls(repo.owner, repo.repo);
+      els.refsHint.textContent = '正在读取仓库引用…';
+      const webUrls = buildWebRefsUrls(repo.owner, repo.repo);
+      const apiUrls = buildRefsApiUrls(repo.owner, repo.repo);
+      const headers = buildGitHubHeaders();
+      const refsData = await loadRepoRefLists(cached, forceRefresh, async (kind) => {
+        const urlKey = kind + 'Url';
         if (typeof fetch === 'function') {
-          const [webTagRes, webBranchRes] = await Promise.allSettled([
-            fetch(webUrls.tagsUrl, { headers: { Accept: 'application/json' }, credentials: 'same-origin' }),
-            fetch(webUrls.branchesUrl, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
-          ]);
-          let webTags = null;
-          let webBranches = null;
-          if (webTagRes.status === 'fulfilled' && webTagRes.value.ok) {
-            webTags = parseGitHubRefsPayload(await webTagRes.value.text());
-          }
-          if (webBranchRes.status === 'fulfilled' && webBranchRes.value.ok) {
-            webBranches = parseGitHubRefsPayload(await webBranchRes.value.text());
-          }
-          if (webTags !== null || webBranches !== null) {
-            const refsData = {
-              tags: webTags || [],
-              branches: webBranches || []
-            };
-            state.refsByRepo.set(repo.repoFullName, refsData);
-            populateRefsDatalist(refsData);
-            return;
+          try {
+            const response = await fetch(webUrls[urlKey], { headers: { Accept: 'application/json' }, credentials: 'same-origin' });
+            const names = response.ok && parseGitHubRefsPayload(await response.text());
+            if (Array.isArray(names)) return names;
+          } catch {
           }
         }
-
-        const { tagsUrl, branchesUrl } = buildRefsApiUrls(repo.owner, repo.repo);
-        const headers = buildGitHubHeaders();
-        const [tagsResult, branchesResult] = await Promise.allSettled([
-          gmFetchText({ url: tagsUrl, headers, timeout: 20000 }).promise,
-          gmFetchText({ url: branchesUrl, headers, timeout: 20000 }).promise
-        ]);
-
-        const tags = [];
-        const branches = [];
-
-        if (tagsResult.status === 'fulfilled' && tagsResult.value.status >= 200 && tagsResult.value.status < 300) {
-          const parsedTags = parseGitHubRefsPayload(tagsResult.value.responseText);
-          if (Array.isArray(parsedTags)) {
-            tags.push(...parsedTags);
-          }
-        } else if (tagsResult.status === 'fulfilled' && tagsResult.value.status >= 400) {
-          els.refsHint.textContent = formatGitHubError(
-            tagsResult.value.status,
-            tagsResult.value.responseText,
-            tagsResult.value.responseHeaders
-          );
-          return;
+        const response = await gmFetchText({ url: apiUrls[urlKey], headers, timeout: 20000 }).promise;
+        if (response.status < 200 || response.status >= 300) {
+          throw new Error(formatGitHubError(response.status, response.responseText, response.responseHeaders));
         }
-
-        if (branchesResult.status === 'fulfilled' && branchesResult.value.status >= 200 && branchesResult.value.status < 300) {
-          const parsedBranches = parseGitHubRefsPayload(branchesResult.value.responseText);
-          if (Array.isArray(parsedBranches)) {
-            branches.push(...parsedBranches);
-          }
-        }
-
-        const refsData = { tags, branches };
-        state.refsByRepo.set(repo.repoFullName, refsData);
-        populateRefsDatalist(refsData);
-      } catch (err) {
-        els.refsHint.textContent = `无法读取 Tags：${err.message}（仍可直接手动输入 Commit SHA 或 Tag）`;
-      }
+        const names = parseGitHubRefsPayload(response.responseText);
+        if (!names) throw new Error('引用列表格式无效');
+        return names;
+      });
+      if (state.refsRequest !== request || state.repo?.repoFullName !== repo.repoFullName) return;
+      state.refsByRepo.set(repo.repoFullName, refsData);
+      populateRefsDatalist(refsData);
     }
 
     function populateRefsDatalist(refsData) {
       const els = ensureDrawer();
       els.baseInput.setRefs(refsData);
       els.headInput.setRefs(refsData);
-
-      if (!els.baseInput.value.trim() && !els.headInput.value.trim()) {
-        if (refsData.tags.length >= 2) {
-          els.baseInput.value = refsData.tags[1];
-          els.headInput.value = refsData.tags[0];
-        } else if (refsData.tags.length === 1 && refsData.branches.length >= 1) {
-          els.baseInput.value = refsData.tags[0];
-          els.headInput.value = refsData.branches[0];
+      const { tags = [], branches = [], errors } = refsData;
+      if (!els.rangeEdited && !state.rangeLookup && !els.baseInput.value && !els.headInput.value) {
+        if (tags.length >= 2) {
+          setCompareRange(els, tags[1], tags[0]);
+        } else if (tags.length === 1 && branches.length) {
+          setCompareRange(els, tags[0], branches[0]);
         }
       }
+      const descriptions = Object.entries({ tags: 'Tag', branches: '分支' }).map(([kind, label]) => {
+        if (errors[kind]) {
+          const retained = refsData[kind] ? `（保留上次 ${refsData[kind].length} 个）` : '';
+          return `${label}加载失败${retained}：${errors[kind]}`;
+        }
+        return `${label} ${refsData[kind].length} 个`;
+      });
+      const failed = Object.keys(errors).length > 0;
+      els.refreshRefsBtn.textContent = failed ? '重试失败引用' : '刷新引用';
+      els.refsHint.textContent = descriptions.join('；') + '。也可手动输入引用。';
+    }
 
-      els.refsHint.textContent = `已加载 ${refsData.tags.length} 个 Tag、${refsData.branches.length} 个分支，也支持输入任意 Commit SHA。`;
+    function initializeRange(els, repo) {
+      const context = JSON.stringify([repo.repoFullName, repo.compareBase, repo.compareHead]);
+      if (els.rangeContext === context) return;
+      els.rangeContext = context;
+      els.rangeEdited = false;
+      const saved = GM_getValue(rangeStorageKey(repo.repoFullName), null);
+      const range = initialRepoRange(repo, saved);
+      setCompareRange(els, range.base, range.head);
+    }
+
+    function rangeStorageKey(repoFullName) {
+      return 'githubAiChangelogRangeV1:' + repoFullName.toLowerCase();
+    }
+
+    function rememberSuccessfulRange(repoFullName, base, head) {
+      state.lastRange = { repoFullName, base, head };
+      GM_setValue(rangeStorageKey(repoFullName), { base, head });
     }
 
     function setGeneratingState(isGenerating) {
       const els = ensureDrawer();
       state.isGenerating = isGenerating;
       els.generateBtn.disabled = isGenerating || !state.repo;
+      els.latestTagBtn.disabled = isGenerating || !state.repo;
       els.regenerateBtn.classList.toggle('hidden', isGenerating || !state.markdown);
       els.abortBtn.classList.toggle('hidden', !isGenerating);
       updateOutputView();
     }
 
-    async function runGenerate(bypassCache = false) {
+    async function runGenerate(bypassCache = false, estimateOnly = false) {
       if (!state.repo || state.isGenerating) {
         return;
       }
       const els = ensureDrawer();
+      state.rangeLookup = null;
+      const repoFullName = state.repo.repoFullName;
       const base = els.baseInput.value.trim();
       const head = els.headInput.value.trim();
 
@@ -3930,7 +4293,7 @@
       const activeProvider = state.settings.providers.find(
         (entry) => entry.id === state.settings.activeProviderId
       );
-      if (!activeProvider) {
+      if (!activeProvider && !estimateOnly) {
         setBanner(els.statusBanner, '请先在设置中至少配置一个 AI 服务。', 'warn');
         switchView('settings');
         openProviderEditor(null);
@@ -3938,39 +4301,96 @@
       }
 
       const commitsOnly = els.commitsOnlyCheckbox.checked;
-      const resolvedLang = resolveOutputLanguage(state.settings.language);
-      const cacheKey = buildCacheKey(
-        state.repo.owner,
-        state.repo.repo,
+      const { owner, repo } = state.repo;
+      const { language, maxPatchChars, customPrompt } = state.settings;
+      const browserLanguage = detectBrowserLanguage();
+      const promptOptions = { owner, repo, base, head, language, browserLanguage, maxPatchChars, customPrompt, commitsOnly };
+      const cacheKey = estimateOnly ? '' : buildCacheKey(
+        owner,
+        repo,
         base,
         head,
         activeProvider.id,
-        resolvedLang.localeCode,
-        commitsOnly
+        resolveOutputLanguage(language, browserLanguage).localeCode,
+        commitsOnly,
+        {
+          provider: activeProvider,
+          maxPatchChars,
+          customPrompt
+        }
       );
 
-      if (!bypassCache) {
+      let staleCacheNote = '';
+      if (!estimateOnly && !bypassCache) {
         const cache = loadCache();
         const cachedEntry = cache[cacheKey];
-        if (cachedEntry && cachedEntry.markdown) {
+        if (isCacheEntryFresh(cachedEntry)) {
           state.markdown = cachedEntry.markdown;
           state.stats = cachedEntry.stats || null;
+          rememberSuccessfulRange(repoFullName, base, head);
           renderStats(els.statsBar, state.stats);
           updateOutputView();
-          setBanner(els.statusBanner, '已命中本地缓存结果，可点击「重新生成」向 AI 重新请求。', 'ok');
+          setBanner(
+            els.statusBanner,
+            `已命中本地缓存结果（缓存于 ${formatCacheAge(cachedEntry.updatedAt)}），可点击「重新生成」向 AI 重新请求。`,
+            'ok'
+          );
           return;
+        }
+        if (cachedEntry && cachedEntry.markdown) {
+          staleCacheNote = `本地缓存已过期（${formatCacheAge(cachedEntry.updatedAt)}），`;
         }
       }
 
+      state.isEstimating = estimateOnly;
       setGeneratingState(true);
-      state.markdown = '';
-      state.stats = null;
-      renderStats(els.statsBar, null);
+      if (!estimateOnly) {
+        state.markdown = '';
+        state.stats = null;
+        state.lastRange = null;
+        renderStats(els.statsBar, null);
+      }
       updateOutputView();
-      setBanner(els.statusBanner, `正在拉取 ${base}...${head} 的 GitHub 对比数据`, 'loading');
+
+      let progressTimer = null;
+      let phaseText = `正在拉取 ${base}...${head} 的 GitHub 对比数据`;
+      let phaseKind = 'loading';
+      let receivedChars = 0;
+      const startedAt = Date.now();
+      const formatElapsed = () => {
+        const totalSeconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+        const minutes = Math.floor(totalSeconds / 60);
+        const seconds = totalSeconds % 60;
+        return minutes > 0 ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`;
+      };
+      const renderProgress = () => {
+        if (!state.isGenerating) {
+          return;
+        }
+        const pieces = [phaseText, formatElapsed()];
+        if (receivedChars > 0) {
+          pieces.push(`已接收 ${receivedChars} 字符`);
+        }
+        const text = pieces.join(' · ');
+        const shimmerText = phaseKind === 'loading'
+          ? els.statusBanner.querySelector('.ai-shimmer-text')
+          : null;
+        if (shimmerText) {
+          shimmerText.textContent = text;
+          return;
+        }
+        setBanner(els.statusBanner, text, phaseKind);
+      };
+      const setPhase = (text, kind = 'loading') => {
+        phaseText = text;
+        phaseKind = kind;
+        renderProgress();
+      };
+      progressTimer = setInterval(renderProgress, 1000);
+      setPhase(`${staleCacheNote}正在拉取 ${base}...${head} 的 GitHub 对比数据`);
 
       try {
-        const compareUrl = buildCompareApiUrl(state.repo.owner, state.repo.repo, base, head);
+        const compareUrl = buildCompareApiUrl(owner, repo, base, head);
         const compareReq = gmFetchText({
           url: compareUrl,
           headers: buildGitHubHeaders(),
@@ -3988,16 +4408,12 @@
           throw new Error(`${base} 与 ${head} 之间没有差异（total_commits = 0）。请检查起止顺序是否正确。`);
         }
 
-        const promptContext = buildChangelogPromptContext(compareData, {
-          owner: state.repo.owner,
-          repo: state.repo.repo,
-          base,
-          head,
-          language: state.settings.language,
-          maxPatchChars: state.settings.maxPatchChars,
-          customPrompt: state.settings.customPrompt,
-          commitsOnly
-        });
+        const promptContext = buildChangelogPromptContext(compareData, promptOptions);
+        if (estimateOnly) {
+          const { promptChars, estimatedTokens } = promptContext.stats;
+          setBanner(els.statusBanner, `${base} → ${head}：输入 ${promptChars} 字符，粗估 ${estimatedTokens} tokens（按 UTF-8 每 4 字节折算，实际值随模型而异）。`, 'info');
+          return;
+        }
 
         state.stats = promptContext.stats;
         renderStats(els.statsBar, promptContext.stats);
@@ -4013,9 +4429,9 @@
           warnings.push(`已按字符预算自动裁剪部分大文件 Diff（未展示 ${promptContext.stats.omittedPatchCount} 个、截断 ${promptContext.stats.partiallyTruncatedPatchCount} 个），全部 Commit 与文件列表仍已保留。`);
         }
         if (warnings.length > 0) {
-          setBanner(els.statusBanner, `${warnings.join(' ')} 正在调用 ${activeProvider.name} 生成中`, 'loading');
+          setPhase(`正在调用 ${activeProvider.name} 生成中（${warnings.length} 条范围提示）`);
         } else {
-          setBanner(els.statusBanner, `正在通过 ${activeProvider.name} (${activeProvider.model}) 生成变更日志`, 'loading');
+          setPhase(`正在通过 ${activeProvider.name} (${activeProvider.model}) 生成变更日志`);
         }
 
         const aiRequestSpec = buildAiRequest(activeProvider, promptContext.systemPrompt, promptContext.userPrompt, {
@@ -4024,6 +4440,8 @@
 
         let parseCursor = 0;
         let rawAiOutput = '';
+        let streamError = '';
+        let receivedStop = false;
         let renderedReasoningNotice = false;
         let pendingRenderTimer = null;
 
@@ -4046,14 +4464,17 @@
           onProgress(rawChunkText) {
             const chunk = parseAiResponseChunk(activeProvider.type, rawChunkText, parseCursor, false);
             parseCursor = chunk.cursor;
+            receivedStop ||= chunk.done;
             if (chunk.errorMessage) {
-              setBanner(els.statusBanner, `AI 接口返回错误：${chunk.errorMessage}`, 'error');
+              streamError = chunk.errorMessage;
+              setPhase(`AI 接口返回错误：${chunk.errorMessage}`, 'error');
             }
             if (chunk.reasoningDelta && !state.markdown && !renderedReasoningNotice) {
               renderedReasoningNotice = true;
-              setBanner(els.statusBanner, `${activeProvider.name} 正在深度思考中`, 'loading');
+              setPhase(`${activeProvider.name} 正在深度思考中`);
             }
             if (chunk.textDelta) {
+              receivedChars += chunk.textDelta.length;
               rawAiOutput += chunk.textDelta;
               const preview = extractStreamingChangelogPreview(rawAiOutput, promptContext);
               if (preview) {
@@ -4073,16 +4494,11 @@
 
         const finalChunk = parseAiResponseChunk(activeProvider.type, aiRes.responseText || '', parseCursor, true);
         if (finalChunk.textDelta) {
+          receivedChars += finalChunk.textDelta.length;
           rawAiOutput += finalChunk.textDelta;
         }
 
-        if (aiRes.status < 200 || aiRes.status >= 300) {
-          const snippet = String(aiRes.responseText || '').trim().slice(0, 160);
-          throw new Error(finalChunk.errorMessage || `AI 服务请求失败 (HTTP ${aiRes.status})${snippet ? `: ${snippet}` : ''}`);
-        }
-        if (finalChunk.errorMessage) {
-          throw new Error(finalChunk.errorMessage);
-        }
+        validateAiCompletion(aiRes, activeProvider, finalChunk, streamError, receivedStop);
         if (!rawAiOutput.trim()) {
           throw new Error('AI 服务未返回有效文本内容，请检查模型名称与接口协议是否匹配。');
         }
@@ -4092,28 +4508,92 @@
           warnings.push('模型未按 JSON 契约返回，已启用标准框架兜底排版。');
         }
         state.markdown = compileCanonicalChangelog(validatedChangelog, promptContext);
+        rememberSuccessfulRange(repoFullName, base, head);
         updateOutputView();
 
         saveCacheEntry(cacheKey, { markdown: state.markdown, stats: state.stats });
+        if (progressTimer) {
+          clearInterval(progressTimer);
+          progressTimer = null;
+        }
         if (warnings.length > 0) {
           setBanner(els.statusBanner, `生成完成（提示：${warnings.join(' ')}）`, 'warn');
         } else {
           setBanner(els.statusBanner, '变更日志生成完成。', 'ok');
         }
       } catch (err) {
+        if (progressTimer) {
+          clearInterval(progressTimer);
+          progressTimer = null;
+        }
         if (err && err.isAbort) {
           setBanner(els.statusBanner, '已停止生成。', 'warn');
         } else {
           setBanner(els.statusBanner, err && err.message ? err.message : '生成失败', 'error');
         }
       } finally {
+        if (progressTimer) {
+          clearInterval(progressTimer);
+          progressTimer = null;
+        }
         state.activeRequest = null;
+        state.isEstimating = false;
         setGeneratingState(false);
+      }
+    }
+
+    function resetProviderFeedback(els) {
+      const request = els.providerRequest;
+      els.providerRequest = null;
+      request?.abort();
+      els.loadModelsBtn.disabled = false;
+      setBanner(els.providerTestBanner, '');
+    }
+
+    function clearModelChoices(els) {
+      resetProviderFeedback(els);
+      els.modelSelect.replaceChildren();
+      els.modelSelect.classList.add('hidden');
+    }
+
+    async function loadModelChoices(els) {
+      clearModelChoices(els);
+      const draft = { type: els.provType.value, endpoint: els.provEndpoint.value.trim(), apiKey: els.provKey.value.trim() };
+      let request;
+      try {
+        if (!draft.endpoint) throw new Error('请先填写 API Endpoint。');
+        request = gmFetchText({ ...buildModelsRequest(draft), timeout: 15000 });
+        els.providerRequest = request;
+        els.loadModelsBtn.disabled = true;
+        setBanner(els.providerTestBanner, '正在读取可用模型…', 'loading');
+        const response = await request.promise;
+        if (els.providerRequest !== request) return;
+        if (response.status < 200 || response.status >= 300) {
+          throw new Error(formatAiError(response.status, response.responseText));
+        }
+        const ids = modelIdsFromResponse(response.responseText);
+        if (!ids.length) throw new Error('服务返回的模型列表为空。');
+        els.modelSelect.append(createEl('option', { value: '', text: '选择可用模型…' }));
+        for (const id of ids) els.modelSelect.append(createEl('option', { value: id, text: id }));
+        if (ids.includes(els.provModel.value)) els.modelSelect.value = els.provModel.value;
+        els.modelSelect.classList.remove('hidden');
+        setBanner(els.providerTestBanner, `已读取 ${ids.length} 个模型。`, 'ok');
+      } catch (err) {
+        if (!request || els.providerRequest === request) {
+          setBanner(els.providerTestBanner, `读取模型失败：${err.message} 可手动填写模型名称。`, 'warn');
+        }
+      } finally {
+        if (els.providerRequest === request) {
+          els.providerRequest = null;
+          els.loadModelsBtn.disabled = false;
+        }
       }
     }
 
     async function testProviderConnection() {
       const els = ensureDrawer();
+      resetProviderFeedback(els);
+      let request = null;
       const draft = {
         id: state.editingProviderId || 'test',
         name: els.provName.value.trim() || 'Test',
@@ -4135,13 +4615,14 @@
         let streamCursor = 0;
         let streamText = '';
         let sawReasoning = false;
-        const req = gmFetchText({
+        request = gmFetchText({
           method: 'POST',
           url: spec.url,
           headers: spec.headers,
           data: spec.body,
           timeout: 45000,
           onProgress(rawChunkText) {
+            if (els.providerRequest !== request) return;
             const chunk = parseAiResponseChunk(draft.type === 'anthropic' ? 'anthropic' : 'openai', rawChunkText, streamCursor, false);
             streamCursor = chunk.cursor;
             if (chunk.textDelta) {
@@ -4153,22 +4634,21 @@
             }
           }
         });
+        els.providerRequest = request;
         let res;
         try {
-          res = await req.promise;
+          res = await request.promise;
         } catch (firstErr) {
+          if (els.providerRequest !== request) return;
           if (firstErr && firstErr.isTimeout && draft.type === 'openai' && /\/chat\/completions(\?.*)?$/.test(spec.url)) {
             setBanner(els.providerTestBanner, '聊天接口超时，正在探测 /models 诊断权限与网络', 'loading');
-            const modelsUrl = spec.url.replace(/\/chat\/completions(\?.*)?$/, '/models$1');
-            const modelHeaders = {};
-            if (spec.headers.Authorization) {
-              modelHeaders.Authorization = spec.headers.Authorization;
-            }
             try {
-              const modelsRes = await gmFetchText({ url: modelsUrl, headers: modelHeaders, timeout: 8000 }).promise;
+              request = gmFetchText({ ...buildModelsRequest(draft), timeout: 8000 });
+              els.providerRequest = request;
+              const modelsRes = await request.promise;
+              if (els.providerRequest !== request) return;
               if (modelsRes.status >= 200 && modelsRes.status < 300) {
-                const modelsJson = JSON.parse(modelsRes.responseText || '{}');
-                const modelIds = Array.isArray(modelsJson.data) ? modelsJson.data.map((item) => item.id).filter(Boolean) : [];
+                const modelIds = modelIdsFromResponse(modelsRes.responseText);
                 const matched = modelIds.includes(draft.model);
                 if (modelIds.length > 0 && !matched) {
                   const samples = modelIds.filter((name) => /deepseek/i.test(name)).slice(0, 4);
@@ -4186,18 +4666,26 @@
           }
           throw firstErr;
         }
+        if (els.providerRequest !== request) return;
         const parsed = parseAiResponseChunk(draft.type === 'anthropic' ? 'anthropic' : 'openai', res.responseText || '', 0, true);
         if (res.status < 200 || res.status >= 300 || parsed.errorMessage) {
-          const snippet = String(res.responseText || '').replace(/\s+/g, ' ').trim().slice(0, 180);
-          const jwtHint = /Invalid JWT serialization/i.test(snippet + (parsed.errorMessage || ''))
+          const diagnostic = parsed.errorMessage || extractAiErrorMessage(res.responseText);
+          const jwtHint = /Invalid JWT serialization/i.test(diagnostic)
             ? '（请点「显示」核对 API Key 是否有效且未被浏览器自动填充为登录密码）'
             : '';
-          throw new Error(`${parsed.errorMessage || `HTTP ${res.status}`}${!parsed.errorMessage && snippet ? ` (${snippet})` : ''}${jwtHint} [请求地址: ${spec.url}]`);
+          throw new Error(`${formatAiError(res.status, res.responseText, draft, parsed.errorMessage)}${jwtHint}`);
         }
-        const preview = (parsed.textDelta || streamText || (parsed.reasoningDelta ? '(收到推理输出)' : 'OK')).trim().slice(0, 60);
+        const preview = (parsed.textDelta || streamText || (parsed.reasoningDelta || sawReasoning ? '(收到推理输出)' : '')).trim().slice(0, 60);
+        if (!parsed.done || !preview) {
+          throw new Error(formatAiError(res.status, res.responseText, draft, '未收到完整且有效的模型响应，请核对 Endpoint 与协议。'));
+        }
         setBanner(els.providerTestBanner, `连接成功：模型返回 "${preview}"`, 'ok');
       } catch (err) {
-        setBanner(els.providerTestBanner, `连接失败：${err.message}`, 'error');
+        if (els.providerRequest === request) {
+          setBanner(els.providerTestBanner, `连接失败：${err.message}`, 'error');
+        }
+      } finally {
+        if (els.providerRequest === request) els.providerRequest = null;
       }
     }
 
@@ -4216,12 +4704,24 @@
           closeDrawer();
         }
       });
-      document.addEventListener('keydown', (event) => {
-        if (event.key === 'Escape' && els.backdrop.classList.contains('open')) {
-          if (closeAllMenus()) {
-            return;
-          }
+      els.backdrop.addEventListener('cancel', (event) => {
+        event.preventDefault();
+        const menuTrigger = els.backdrop.querySelector('[aria-expanded="true"]');
+        if (closeAllMenus()) {
+          menuTrigger?.focus();
+        } else {
           closeDrawer();
+        }
+      });
+      els.backdrop.addEventListener('keydown', (event) => {
+        if (event.key !== 'Tab') return;
+        const tabbable = [...els.backdrop.querySelectorAll('button, input, textarea, select, a[href], [tabindex]')]
+          .filter(node => node.tabIndex >= 0 && !node.disabled && node.getClientRects().length && !node.closest('.gh-overlay:not(.is-open)'));
+        const first = tabbable[0];
+        const last = tabbable[tabbable.length - 1];
+        if (first && els.shadow.activeElement === (event.shiftKey ? first : last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
         }
       });
 
@@ -4235,13 +4735,51 @@
       });
 
       els.swapRefsBtn.addEventListener('click', () => {
-        const oldBase = els.baseInput.value;
-        els.baseInput.value = els.headInput.value;
-        els.headInput.value = oldBase;
+        els.rangeEdited = true;
+        setCompareRange(els, els.headInput.value, els.baseInput.value);
+      });
+
+      for (const picker of [els.baseInput, els.headInput]) {
+        const onEdit = () => {
+          els.rangeEdited = true;
+          syncExportControls(els);
+        };
+        picker.input.addEventListener('input', onEdit);
+        picker.input.addEventListener('change', onEdit);
+      }
+
+      els.latestTagBtn.addEventListener('click', async () => {
+        if (!state.repo || state.isGenerating || state.rangeLookup) {
+          return;
+        }
+        const lookup = Symbol();
+        state.rangeLookup = lookup;
+        const previousBase = els.baseInput.value;
+        const previousHead = els.headInput.value;
+        const headers = buildGitHubHeaders();
+        setBanner(els.statusBanner, '正在读取最新正式版和默认分支…', 'loading');
+        try {
+          const range = await resolveReleaseRange(state.repo.owner, state.repo.repo, (url) =>
+            gmFetchText({ url, headers, timeout: 20000 }).promise);
+          if (state.rangeLookup !== lookup) return;
+          if (previousBase !== els.baseInput.value || previousHead !== els.headInput.value) {
+            setBanner(els.statusBanner, '已保留手动选择的范围。', 'info');
+            return;
+          }
+          setCompareRange(els, range.base, range.head);
+          els.rangeEdited = true;
+          const note = range.fallback ? '未找到正式版，使用列表首个 Tag。' : '';
+          setBanner(els.statusBanner, `${note}已填入 ${range.base} → ${range.head}。`, range.fallback ? 'warn' : 'info');
+        } catch (err) {
+          if (state.rangeLookup === lookup) setBanner(els.statusBanner, err.message, 'warn');
+        } finally {
+          if (state.rangeLookup === lookup) state.rangeLookup = null;
+        }
       });
 
       els.refreshRefsBtn.addEventListener('click', () => fetchRepoRefs(true));
       els.generateBtn.addEventListener('click', () => runGenerate(false));
+      els.estimateBtn.addEventListener('click', () => runGenerate(false, true));
       els.regenerateBtn.addEventListener('click', () => runGenerate(true));
       els.abortBtn.addEventListener('click', () => {
         if (state.activeRequest) {
@@ -4258,29 +4796,85 @@
         updateOutputView();
       });
 
-      els.copyBtn.addEventListener('click', async () => {
-        if (!state.markdown) {
+      const copyTextToClipboard = async (text) => {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
           return;
         }
-        try {
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            await navigator.clipboard.writeText(state.markdown);
-          } else if (typeof GM_setClipboard === 'function') {
-            GM_setClipboard(state.markdown);
-          }
-          els.copyBtn.textContent = '已复制 ✓';
-          setTimeout(() => {
-            els.copyBtn.textContent = '复制 Markdown';
-          }, 1600);
-        } catch (_err) {
-          if (typeof GM_setClipboard === 'function') {
-            GM_setClipboard(state.markdown);
-          }
+        if (typeof GM_setClipboard === 'function') {
+          GM_setClipboard(text);
+          return;
         }
+        throw new Error('浏览器未提供剪贴板权限');
+      };
+      const copyWithFeedback = async (button, text, defaultLabel) => {
+        try {
+          await copyTextToClipboard(text);
+        } catch (_err) {
+          if (typeof GM_setClipboard !== 'function') {
+            return;
+          }
+          GM_setClipboard(text);
+        }
+        button.textContent = '已复制 ✓';
+        setTimeout(() => {
+          button.textContent = defaultLabel;
+        }, 1600);
+      };
+      const sanitizeFilenamePart = (value) => {
+        const cleaned = String(value || '').trim().replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '');
+        return cleaned || 'range';
+      };
+      const buildDownloadFilename = () => {
+        const range = state.lastRange;
+        return `${sanitizeFilenamePart(range.repoFullName)}-${sanitizeFilenamePart(range.base)}-to-${sanitizeFilenamePart(range.head)}.md`;
+      };
+
+      els.copyBtn.addEventListener('click', () => {
+        if (els.copyBtn.disabled) {
+          return;
+        }
+        void copyWithFeedback(els.copyBtn, state.markdown, '复制 Markdown');
+      });
+
+      els.releaseCopyBtn.addEventListener('click', () => {
+        if (els.releaseCopyBtn.disabled) {
+          return;
+        }
+        void copyWithFeedback(els.releaseCopyBtn, extractReleaseNotes(state.markdown), '复制 Release 正文');
+      });
+
+      els.downloadBtn.addEventListener('click', () => {
+        if (els.downloadBtn.disabled) {
+          return;
+        }
+        const blob = new Blob([state.markdown], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = buildDownloadFilename();
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
       });
 
       els.newProviderBtn.addEventListener('click', () => openProviderEditor(null));
+      els.loadModelsBtn.addEventListener('click', () => loadModelChoices(els));
+      els.modelSelect.addEventListener('change', () => {
+        resetProviderFeedback(els);
+        if (els.modelSelect.value) els.provModel.value = els.modelSelect.value;
+      });
+      els.provName.addEventListener('input', () => resetProviderFeedback(els));
+      els.provModel.addEventListener('input', () => {
+        resetProviderFeedback(els);
+        els.modelSelect.value = els.provModel.value;
+      });
+      els.provType.addEventListener('change', () => clearModelChoices(els));
+      els.provEndpoint.addEventListener('input', () => clearModelChoices(els));
+      els.provKey.addEventListener('input', () => clearModelChoices(els));
       els.cancelProviderBtn.addEventListener('click', () => {
+        clearModelChoices(els);
         els.providerEditor.classList.add('hidden');
       });
 
@@ -4290,6 +4884,7 @@
           if (!preset) {
             return;
           }
+          clearModelChoices(els);
           els.provName.value = preset.name;
           els.provType.value = preset.type;
           els.provEndpoint.value = preset.endpoint;
@@ -4299,6 +4894,7 @@
       });
 
       els.saveProviderBtn.addEventListener('click', () => {
+        resetProviderFeedback(els);
         const candidate = normalizeProviderConfig({
           id: state.editingProviderId || `prov_${Date.now()}`,
           name: els.provName.value,
@@ -4360,25 +4956,14 @@
       if (!document.body) {
         return;
       }
-      const detected = parseGitHubRepoUrl(window.location.href, {
-        isNotFoundPage: detectNotFoundPage()
-      });
-      if (detected) {
-        state.repo = detected;
-      } else {
-        state.repo = null;
-      }
+      syncRepoMount();
       const els = ensureDrawer();
       syncThemeAttributes();
       if (state.repo) {
         els.repoBadge.textContent = state.repo.repoFullName;
         els.generateBtn.disabled = state.isGenerating;
-        if (state.repo.compareBase) {
-          els.baseInput.value = state.repo.compareBase;
-        }
-        if (state.repo.compareHead) {
-          els.headInput.value = state.repo.compareHead;
-        }
+        els.latestTagBtn.disabled = state.isGenerating;
+        initializeRange(els, state.repo);
         if (!state.isGenerating && !state.markdown) {
           if (state.settings.providers.length === 0) {
             setBanner(els.statusBanner, '首次使用请先点击右上角「设置」添加一个 AI 服务配置。', 'info');
@@ -4389,6 +4974,7 @@
       } else {
         els.repoBadge.textContent = '非仓库页面（可先配置全局设置）';
         els.generateBtn.disabled = true;
+        els.latestTagBtn.disabled = true;
         els.refsHint.textContent = '打开任意 GitHub 仓库页面后即可读取 Tags 与分支。';
         if (initialTab === 'main') {
           setBanner(
@@ -4401,9 +4987,11 @@
       syncProviderSelects();
       switchView(initialTab);
       updateOutputView();
-      if (!els.backdrop.classList.contains('open')) {
+      if (!els.backdrop.open) {
+        els.backdrop.showModal();
         void els.backdrop.offsetWidth;
         els.backdrop.classList.add('open');
+        (initialTab === 'settings' ? els.newProviderBtn : els.baseInput.input).focus({ preventScroll: true });
       }
       if (state.repo) {
         fetchRepoRefs(false);
@@ -4412,8 +5000,10 @@
 
     function closeDrawer() {
       closeAllMenus();
-      if (drawerElements) {
+      if (drawerElements?.backdrop.open) {
+        resetProviderFeedback(drawerElements);
         drawerElements.backdrop.classList.remove('open');
+        drawerElements.backdrop.close();
       }
     }
 
@@ -4460,6 +5050,7 @@
     }
 
     function syncRepoMount() {
+      if (state.lastHref !== window.location.href) state.rangeLookup = null;
       const parsedRepo = parseGitHubRepoUrl(window.location.href, {
         isNotFoundPage: detectNotFoundPage()
       });
@@ -4470,6 +5061,14 @@
           state.activeRequest = null;
         }
         state.repo = null;
+        state.refsRequest = null;
+        if (drawerElements) {
+          drawerElements.latestTagBtn.disabled = true;
+          drawerElements.rangeContext = null;
+          syncExportControls(drawerElements);
+          drawerElements.baseInput.setRefs({});
+          drawerElements.headInput.setRefs({});
+        }
         unmountTriggers();
         return;
       }
@@ -4478,22 +5077,33 @@
       state.repo = parsedRepo;
       if (drawerElements && !state.isGenerating) {
         drawerElements.generateBtn.disabled = false;
+        drawerElements.latestTagBtn.disabled = false;
       }
 
       if (repoChanged) {
+        state.refsRequest = null;
         if (state.activeRequest) {
           state.activeRequest.abort();
           state.activeRequest = null;
         }
         if (drawerElements) {
-          drawerElements.baseInput.value = parsedRepo.compareBase || '';
-          drawerElements.headInput.value = parsedRepo.compareHead || '';
+          drawerElements.baseInput.setRefs({});
+          drawerElements.headInput.setRefs({});
+          drawerElements.refreshRefsBtn.textContent = '刷新引用';
+          drawerElements.refsHint.textContent = '正在读取仓库引用…';
+          drawerElements.repoBadge.textContent = parsedRepo.repoFullName;
           state.markdown = '';
           state.stats = null;
+          state.lastRange = null;
           setBanner(drawerElements.statusBanner, '');
           renderStats(drawerElements.statsBar, null);
           updateOutputView();
         }
+      }
+
+      if (drawerElements) {
+        initializeRange(drawerElements, parsedRepo);
+        if (repoChanged && drawerElements.backdrop.classList.contains('open')) fetchRepoRefs(false);
       }
 
       const actionsList = document.querySelector(
@@ -4594,9 +5204,14 @@
       resolveOutputLanguage,
       parseGitHubRepoUrl,
       buildCompareApiUrl,
+      buildLatestReleaseApiUrl,
+      resolveReleaseRange,
       buildRefsApiUrls,
       buildWebRefsUrls,
       parseGitHubRefsPayload,
+      loadRepoRefLists,
+      initialRepoRange,
+      reportMatchesRange,
       isNoiseFile,
       buildChangelogPromptContext,
       normalizeSectionKey,
@@ -4604,16 +5219,23 @@
       parseAndValidateChangelog,
       extractStreamingChangelogPreview,
       compileCanonicalChangelog,
+      extractReleaseNotes,
       normalizeEndpoint,
       normalizeProviderConfig,
+      buildModelsRequest,
+      modelIdsFromResponse,
       buildAiRequest,
       parseAiResponseChunk,
       sanitizeSafeHttpUrl,
       parseMarkdownAst,
       buildCacheKey,
+      isCacheEntryFresh,
+      formatCacheAge,
       pruneCacheEntries,
       parseRateLimitHeaders,
-      formatGitHubError
+      formatGitHubError,
+      formatAiError,
+      validateAiCompletion
     };
   }
 })();

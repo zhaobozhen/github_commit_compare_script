@@ -11,8 +11,12 @@ const {
   parseGitHubRepoUrl,
   buildCompareApiUrl,
   buildRefsApiUrls,
+  resolveReleaseRange,
   buildWebRefsUrls,
   parseGitHubRefsPayload,
+  loadRepoRefLists,
+  initialRepoRange,
+  reportMatchesRange,
   isNoiseFile,
   buildChangelogPromptContext,
   normalizeSectionKey,
@@ -20,15 +24,20 @@ const {
   parseAndValidateChangelog,
   extractStreamingChangelogPreview,
   compileCanonicalChangelog,
+  extractReleaseNotes,
   normalizeEndpoint,
   buildAiRequest,
   parseAiResponseChunk,
   sanitizeSafeHttpUrl,
   parseMarkdownAst,
   buildCacheKey,
+  isCacheEntryFresh,
+  formatCacheAge,
   pruneCacheEntries,
   parseRateLimitHeaders,
-  formatGitHubError
+  formatGitHubError,
+  formatAiError,
+  validateAiCompletion
 } = require('./github-ai-changelog.user.js');
 
 test('parseGitHubRepoUrl detects repo pages, compare refs, and excludes non-repo routes', () => {
@@ -111,6 +120,64 @@ test('buildCompareApiUrl and buildRefsApiUrls encode slash-containing refs safel
   assert.deepEqual(parseGitHubRefsPayload('{"refs":["2.5.5.1","2.5.5"]}'), ['2.5.5.1', '2.5.5']);
   assert.deepEqual(parseGitHubRefsPayload('[{"name":"v1.0"}]'), ['v1.0']);
   assert.equal(parseGitHubRefsPayload('<html>not json</html>'), null);
+});
+
+test('refs retain successful lists and retry failed categories, including stale cached lists', async () => {
+  const calls = [];
+  let rejectBranches = true;
+  const load = async (kind) => {
+    calls.push(kind);
+    if (kind === 'branches' && rejectBranches) throw new Error('offline');
+    return kind === 'tags' ? [] : ['trunk'];
+  };
+  const partial = await loadRepoRefLists(null, false, load);
+  assert.deepEqual(calls.splice(0), ['tags', 'branches']);
+  assert.deepEqual(partial, { tags: [], errors: { branches: 'offline' } });
+  rejectBranches = false;
+  const complete = await loadRepoRefLists(partial, true, load);
+  assert.deepEqual(calls.splice(0), ['branches']);
+  assert.deepEqual(complete, { tags: [], branches: ['trunk'], errors: {} });
+  await loadRepoRefLists(complete, false, load);
+  assert.deepEqual(calls.splice(0), []);
+  rejectBranches = true;
+  const stale = await loadRepoRefLists(complete, true, load);
+  assert.deepEqual(calls, ['tags', 'branches']);
+  assert.deepEqual(stale, { tags: [], branches: ['trunk'], errors: { branches: 'offline' } });
+});
+
+test('only the same repository and ordered ref pair match a completed report', () => {
+  const report = { repoFullName: 'acme/app', base: 'v1', head: 'release/Next' };
+  assert.equal(reportMatchesRange(report, 'Acme/App', ' v1', 'release/Next '), true);
+  assert.equal(reportMatchesRange(report, 'acme/app', 'release/Next', 'v1'), false);
+  assert.equal(reportMatchesRange(report, 'acme/app', 'v1', 'release/next'), false);
+  assert.equal(reportMatchesRange(report, 'acme/other', 'v1', 'release/Next'), false);
+  assert.equal(reportMatchesRange(report, null, 'v1', 'release/Next'), false);
+  assert.equal(reportMatchesRange(null, 'acme/app', 'v1', 'release/Next'), false);
+});
+
+test('initial range prioritizes explicit compare URLs over saved successful ranges', () => {
+  const saved = { base: 'v1', head: 'feature/next' };
+  assert.deepEqual(initialRepoRange({}, saved), saved);
+  assert.deepEqual(initialRepoRange({ compareBase: 'v2', compareHead: 'v3' }, saved), { base: 'v2', head: 'v3' });
+  assert.deepEqual(initialRepoRange({ compareHead: 'override' }, saved), { base: '', head: 'override' });
+  assert.deepEqual(initialRepoRange({}, { base: '', head: 'invalid' }), { base: '', head: '' });
+});
+
+test('release shortcut uses release metadata and only falls back to tags on 404', async () => {
+  const root = 'https://api.github.com/repos/acme/widget';
+  const lookup = (releaseStatus, tags = []) => resolveReleaseRange('acme', 'widget', async (url) => {
+    if (url === root) return { status: 200, responseText: '{"default_branch":"release/main"}' };
+    if (url === root + '/releases/latest') {
+      return { status: releaseStatus, responseText: '{"tag_name":"v2","target_commitish":"stable"}' };
+    }
+    assert.equal(releaseStatus, 404);
+    assert.equal(url, root + '/tags?per_page=1');
+    return { status: 200, responseText: JSON.stringify(tags) };
+  });
+  assert.deepEqual(await lookup(200), { base: 'v2', head: 'release/main', fallback: false });
+  assert.deepEqual(await lookup(404, [{ name: 'nightly' }]), { base: 'nightly', head: 'release/main', fallback: true });
+  await assert.rejects(lookup(404), /没有可用/);
+  await assert.rejects(lookup(403), /403/);
 });
 
 test('isNoiseFile filters lockfiles, minified assets, and binaries without dropping source files', () => {
@@ -412,8 +479,42 @@ test('sanitizeSafeHttpUrl and parseMarkdownAst prevent unsafe links and parse bl
 });
 
 test('pruneCacheEntries, parseRateLimitHeaders, and formatGitHubError behave as expected', () => {
-  const key = buildCacheKey('acme', 'app', 'v1', 'v2', 'p1', 'zh-CN', false);
-  assert.equal(key, 'acme::app::v1::v2::p1::zh-CN::diff');
+  const baseKey = buildCacheKey('acme', 'app', 'v1', 'v2', 'p1', 'zh-CN', false, {
+    provider: { endpoint: 'https://api.example.com/v1/chat/completions', model: 'model-a' },
+    maxPatchChars: 36000,
+    customPrompt: ''
+  });
+  assert.match(baseKey, /^v2::acme::app::v1::v2::p1::zh-CN::diff::/);
+  assert.notEqual(
+    baseKey,
+    buildCacheKey('acme', 'app', 'v1', 'v2', 'p1', 'zh-CN', false, {
+      provider: { endpoint: 'https://api.example.com/v1/chat/completions', model: 'model-a' },
+      maxPatchChars: 20000,
+      customPrompt: ''
+    })
+  );
+  assert.notEqual(
+    baseKey,
+    buildCacheKey('acme', 'app', 'v1', 'v2', 'p1', 'zh-CN', false, {
+      provider: { endpoint: 'https://api.example.com/v1/chat/completions', model: 'model-b' },
+      maxPatchChars: 36000,
+      customPrompt: ''
+    })
+  );
+  assert.notEqual(
+    baseKey,
+    buildCacheKey('acme', 'app', 'v1', 'v2', 'p1', 'zh-CN', false, {
+      provider: { endpoint: 'https://api.example.com/v1/chat/completions', model: 'model-a' },
+      maxPatchChars: 36000,
+      customPrompt: '突出兼容性影响'
+    })
+  );
+
+  const now = 1700000000000;
+  assert.equal(isCacheEntryFresh({ markdown: 'ok', updatedAt: now - 1000 }, now), true);
+  assert.equal(isCacheEntryFresh({ markdown: 'ok', updatedAt: now - 7 * 60 * 60 * 1000 }, now), false);
+  assert.equal(formatCacheAge(now - 90 * 1000, now), '1 分钟前');
+  assert.equal(formatCacheAge(now - 3 * 60 * 60 * 1000, now), '3 小时前');
 
   const pruned = pruneCacheEntries(
     {
@@ -429,6 +530,22 @@ test('pruneCacheEntries, parseRateLimitHeaders, and formatGitHubError behave as 
   assert.deepEqual(parseRateLimitHeaders(headers), { remaining: 0, resetEpochSeconds: 1700000000 });
   assert.match(formatGitHubError(403, '{"message":"rate limit"}', headers), /5000/);
   assert.match(formatGitHubError(404, '{"message":"Not Found"}', ''), /私有仓库/);
+});
+
+test('formatAiError maps common provider failures to actionable advice', () => {
+  const provider = { name: 'DeepSeek', model: 'deepseek-chat' };
+  assert.match(formatAiError(401, '{"error":{"message":"Invalid API key"}}', provider), /API Key/);
+  assert.match(formatAiError(404, '{"error":{"message":"model not found"}}', provider), /模型|Endpoint/);
+  assert.match(formatAiError(429, '{"error":{"message":"rate limit exceeded"}}', provider), /限流/);
+  assert.match(
+    formatAiError(400, '{"error":{"message":"This model\'s maximum context length is 8192 tokens"}}', provider),
+    /上下文|Diff 字符预算/
+  );
+  assert.match(formatAiError(500, '{"error":{"message":"upstream unavailable"}}', provider), /服务端错误/);
+  assert.match(formatAiError(502, '<!DOCTYPE html><html>bad gateway</html>', provider), /HTML/);
+  assert.match(formatAiError(413, '{"error":{"message":"request entity too large"}}', provider), /Diff 字符预算/);
+  assert.match(formatAiError(402, '{"error":{"message":"payment required"}}', provider), /付费|余额/);
+  assert.match(formatAiError(200, '', provider, 'insufficient_quota'), /限流|额度/);
 });
 
 test('normalizeSectionKey and extractJsonObjectText handle aliases, fences, and embedded JSON', () => {
@@ -546,6 +663,47 @@ test('extractStreamingChangelogPreview converts partial JSON into formatted Mark
   assert.equal(preview.includes('{"summary"'), false);
 });
 
+test('extractReleaseNotes removes the report title, range quote, format note, and scope footer', () => {
+  const structured = compileCanonicalChangelog(
+    {
+      isStructured: true,
+      summary: '本次更新改进了对比入口。',
+      sections: {
+        breaking: [],
+        features: [{ title: '快捷范围', detail: '一键填入最新 Tag 到默认分支', commits: ['1234567'], modules: [] }],
+        fixes: [],
+        performance: [],
+        refactoring: [],
+        chore: []
+      }
+    },
+    {
+      grounding: { owner: 'acme', repo: 'widget', base: 'v1.0', head: 'main', language: 'zh-CN' },
+      stats: { returnedCommits: 2, listedFiles: 3, totalAdditions: 5, totalDeletions: 1, includedPatchCount: 3 }
+    }
+  );
+  const release = extractReleaseNotes(structured);
+  assert.match(release, /^## 概览/m);
+  assert.match(release, /## 新增功能/);
+  assert.equal(release.includes('# 变更日志'), false);
+  assert.equal(release.includes('对比范围'), false);
+  assert.equal(release.includes('数据范围说明'), false);
+  assert.equal(release.includes('---'), false);
+
+  const fallback = compileCanonicalChangelog(
+    { isStructured: false, summary: '', sections: {}, fallbackBody: '- Something changed' },
+    {
+      grounding: { owner: 'acme', repo: 'widget', base: 'v1.0', head: 'main', language: 'en' },
+      stats: { returnedCommits: 2, listedFiles: 3, totalAdditions: 5, totalDeletions: 1, includedPatchCount: 3 }
+    }
+  );
+  const englishRelease = extractReleaseNotes(fallback);
+  assert.match(englishRelease, /Something changed/);
+  assert.equal(englishRelease.includes('# Changelog'), false);
+  assert.equal(englishRelease.includes('Format Note'), false);
+  assert.equal(englishRelease.includes('Scope Note'), false);
+});
+
 test('resolveOutputLanguage follows browser locale when auto and preserves explicit overrides', () => {
   assert.equal(typeof detectBrowserLanguage(''), 'string');
   assert.equal(resolveOutputLanguage('auto', 'zh-CN').templateLocale, 'zh-CN');
@@ -640,4 +798,88 @@ test('parseAndValidateChangelog handles array of categories, nested items, and b
   const emptySectionsDoc = { isStructured: true, summary: '只有概览', sections: { breaking: [], features: [], fixes: [], performance: [], refactoring: [], chore: [] } };
   const emptyCompiled = compileCanonicalChangelog(emptySectionsDoc, { grounding: { owner: 'a', repo: 'b', language: 'zh-CN' } });
   assert.match(emptyCompiled, /未提炼出分类变更条目/);
+});
+
+test('AI completion requires an explicit stream end and preserves truncation errors', () => {
+  const stream = (payload) => 'data: ' + JSON.stringify(payload) + '\n\n';
+  const preview = stream({ choices: [{ delta: { content: '{"summary":"draft' } }] });
+  const first = parseAiResponseChunk('openai', preview);
+  const eof = parseAiResponseChunk('openai', preview, first.cursor, true);
+  assert.equal(first.done || eof.done, false);
+  for (const [type, reason, nonStream] of [
+    ['openai', { choices: [{ finish_reason: 'length' }] }, { choices: [{ finish_reason: 'length', message: { content: 'draft' } }] }],
+    ['anthropic', { type: 'message_delta', delta: { stop_reason: 'max_tokens' } }, { stop_reason: 'max_tokens', content: [{ type: 'text', text: 'draft' }] }]
+  ]) {
+    for (const source of [stream(reason) + 'data: [DONE]\n', JSON.stringify(nonStream)]) {
+      assert.match(parseAiResponseChunk(type, source, 0, true).errorMessage, /输出达到长度上限/);
+    }
+  }
+  const stop = stream({ choices: [{ finish_reason: 'stop' }] });
+  assert.equal(parseAiResponseChunk('openai', preview + stop, first.cursor, true).done, true);
+  assert.match(parseAiResponseChunk('openai', preview + 'data: {bad}\ndata: [DONE]\n', 0, true).errorMessage, /无法解析/);
+});
+
+test('billing guidance preserves the actual HTTP status and takes precedence over quota wording', () => {
+  const exhausted = formatAiError(402, '{"error":{"code":"insufficient_quota"}}');
+  assert.match(exhausted, /HTTP 402/);
+  assert.match(exhausted, /账单/);
+  assert.doesNotMatch(exhausted, /稍后重试/);
+  assert.match(formatAiError(400, 'insufficient credit'), /HTTP 400/);
+});
+
+test('HTTP 429 keeps the provider error whether the SSE frame arrives during progress or at completion', () => {
+  const provider = { type: 'openai', name: 'Test' };
+  for (const [code, advice] of [
+    ['insufficient_quota', /HTTP 429.*检查服务商账单与额度/],
+    ['rate_limit_exceeded', /限流.*稍后重试/]
+  ]) {
+    const frame = 'data: ' + JSON.stringify({ error: { code, message: 'Request rejected' } }) + '\n\n';
+    const response = { status: 429, responseText: frame };
+    for (const progressText of [frame, '']) {
+      const progress = parseAiResponseChunk(provider.type, progressText);
+      const finalChunk = parseAiResponseChunk(provider.type, frame, progress.cursor, true);
+      assert.throws(() => validateAiCompletion(response, provider, finalChunk, progress.errorMessage, progress.done), advice);
+    }
+  }
+});
+
+test('generated content cannot change the diagnosis of a failed stream', () => {
+  const body = 'invalid token; insufficient_quota; context length; <html>';
+  const frame = 'data: ' + JSON.stringify({ choices: [{ delta: { content: body } }] }) + '\n';
+  const prefix = { name: 'Local' };
+  for (const diagnosis of ['未收到完成标记', '模型输出达到长度上限', '部分响应数据无法解析']) {
+    assert.equal(formatAiError(200, frame, prefix, diagnosis), '[Local] ' + diagnosis);
+  }
+  const failure = frame + 'data: {"error":{"code":"insufficient_quota","message":"Request rejected"}}\n';
+  const parsed = parseAiResponseChunk('openai', failure, 0, true);
+  assert.match(formatAiError(200, failure, prefix, parsed.errorMessage), /账单/);
+  assert.match(formatAiError(403, '{"error":{"message":"Denied"},"echo":"invalid token"}'), /403/);
+  assert.match(formatAiError(200, '<html>proxy login</html>', prefix, '未收到有效响应'), /HTML/);
+});
+
+test('model discovery uses the configured origin, protocol credentials and user-entered model namespace', () => {
+  const { buildModelsRequest, modelIdsFromResponse } = require('./github-ai-changelog.user.js');
+  const request = buildModelsRequest({ type: 'openai', endpoint: 'https://proxy.example/api/v1?region=us', apiKey: 'Bearer example' });
+  assert.equal(request.url, 'https://proxy.example/api/v1/models?region=us');
+  assert.equal(request.headers.Authorization, 'Bearer example');
+  const claude = buildModelsRequest({ type: 'anthropic', endpoint: 'https://proxy.example/v1/messages', apiKey: 'example' });
+  assert.equal(claude.url, 'https://proxy.example/v1/models?limit=1000');
+  assert.equal(claude.headers['x-api-key'], 'example');
+  assert.equal(claude.headers['anthropic-version'], '2023-06-01');
+  assert.deepEqual(modelIdsFromResponse('{"data":[null,{"id":"vendor/model"},{"id":"vendor/model"},{"id":99}]}'), ['vendor/model']);
+  assert.throws(() => modelIdsFromResponse('{"error":"unexpected"}'), /模型列表/);
+  assert.deepEqual(buildModelsRequest({ endpoint: 'http://localhost:11434/v1' }).headers, {});
+});
+
+test('input estimate covers actual system and user prompts after diff selection', () => {
+  const options = { owner: 'example', repo: 'repo', base: 'v1', head: 'v2', language: 'zh-CN' };
+  const data = { files: [{ filename: 'feature.js', patch: '+ 新内容' }], commits: [] };
+  const full = buildChangelogPromptContext(data, options);
+  const baseline = buildChangelogPromptContext(data, { ...options, commitsOnly: true, customPrompt: '精简' });
+  for (const result of [full, baseline]) {
+    assert.equal(result.stats.promptChars, result.systemPrompt.length + result.userPrompt.length);
+    assert.equal(result.stats.estimatedTokens, Math.ceil(Buffer.byteLength(result.systemPrompt + result.userPrompt) / 4));
+  }
+  assert.match(full.userPrompt, /新内容/);
+  assert.doesNotMatch(baseline.userPrompt, /新内容/);
 });
