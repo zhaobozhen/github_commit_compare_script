@@ -10,6 +10,7 @@ const {
   resolveOutputLanguage,
   parseGitHubRepoUrl,
   buildCompareApiUrl,
+  completeCompareCommits,
   buildRefsApiUrls,
   resolveReleaseRange,
   buildWebRefsUrls,
@@ -122,6 +123,59 @@ test('buildCompareApiUrl and buildRefsApiUrls encode slash-containing refs safel
   assert.equal(parseGitHubRefsPayload('<html>not json</html>'), null);
 });
 
+test('completeCompareCommits rebuilds the range from pinned pages and preserves the original file coverage', async () => {
+  const commits = Array.from({ length: 300 }, (_, index) => ({ sha: (index + 1000).toString(16).padStart(40, '0') }));
+  const original = {
+    base_commit: { sha: 'f'.repeat(40) },
+    total_commits: commits.length,
+    commits: commits.slice(-250),
+    files: [{ filename: 'app.js', patch: '+new' }]
+  };
+  const pinnedUrl = buildCompareApiUrl('acme', 'app', original.base_commit.sha, commits.at(-1).sha);
+  for (const overlap of [false, true]) {
+    const paged = [...commits];
+    if (overlap) paged.splice(100, 0, { sha: commits[99].sha.toUpperCase() });
+    const progress = [];
+    let calls = 0;
+    const complete = await completeCompareCommits(original, pinnedUrl, async url => {
+      const pageUrl = new URL(url);
+      assert.equal(pageUrl.origin + pageUrl.pathname, pinnedUrl);
+      assert.equal(pageUrl.searchParams.get('per_page'), '100');
+      calls += 1;
+      assert.equal(Number(pageUrl.searchParams.get('page')), calls);
+      return { total_commits: 300, commits: paged.slice((calls - 1) * 100, calls * 100) };
+    }, (count, total) => { assert.equal(total, 300); progress.push(count); });
+    assert.equal(calls, overlap ? 4 : 3);
+    assert.deepEqual(progress, overlap ? [100, 199, 299, 300] : [100, 200, 300]);
+    assert.deepEqual(complete.commits.map(entry => entry.sha.toLowerCase()), commits.map(entry => entry.sha));
+    assert.equal(complete.files, original.files);
+    assert.equal(complete.base_commit, original.base_commit);
+    assert.equal(original.commits.length, 250);
+    assert.equal(await completeCompareCommits(complete, pinnedUrl, () => assert.fail('already complete')), complete);
+  }
+});
+
+test('completeCompareCommits rejects missing commits, inconsistent pages and interrupted requests', async () => {
+  const commit = { sha: 'a'.repeat(40) };
+  const other = { sha: 'b'.repeat(40) };
+  const original = { total_commits: 2, commits: [commit], files: [] };
+  const pinnedUrl = buildCompareApiUrl('acme', 'app', 'e'.repeat(40), commit.sha);
+  const read = (getPage) => completeCompareCommits(original, pinnedUrl, getPage);
+  for (const [rows, message] of [
+    [[], /0 \/ 2/],
+    [[commit, commit], /1 \/ 2/],
+    [[{ sha: 'bad' }, commit], /完整 SHA/],
+    [[other, { sha: 'c'.repeat(40) }], /缺少原对比/],
+    [[other, commit, { sha: 'c'.repeat(40) }], /3 \/ 2/]
+  ]) {
+    await assert.rejects(read(() => ({ total_commits: 2, commits: rows })), message);
+  }
+  await assert.rejects(read(() => ({ total_commits: 3, commits: [other, commit] })), /范围不一致/);
+  for (const error of [new Error('GitHub 请求超出限额'), new Error('请求已取消')]) {
+    await assert.rejects(read(() => { throw error; }), caught => caught === error);
+  }
+});
+
 test('refs retain successful lists and retry failed categories, including stale cached lists', async () => {
   const calls = [];
   let rejectBranches = true;
@@ -161,6 +215,21 @@ test('initial range prioritizes explicit compare URLs over saved successful rang
   assert.deepEqual(initialRepoRange({ compareBase: 'v2', compareHead: 'v3' }, saved), { base: 'v2', head: 'v3' });
   assert.deepEqual(initialRepoRange({ compareHead: 'override' }, saved), { base: '', head: 'override' });
   assert.deepEqual(initialRepoRange({}, { base: '', head: 'invalid' }), { base: '', head: '' });
+});
+
+test('Release export warns when either resolved ref moved and clears after a ref moves back', () => {
+  const { reportRangeWarning } = require('./github-ai-changelog.user.js');
+  const base = 'a'.repeat(40);
+  const head = 'b'.repeat(40);
+  const next = 'c'.repeat(40);
+  const report = { repoFullName: 'acme/app', base: 'v1', head: 'main', revision: base + '...' + head };
+  const warning = latestRevision => reportRangeWarning({ ...report, latestRevision }, 'acme/app', 'v1', 'main');
+  assert.equal(warning(''), '');
+  assert.equal(warning(report.revision), '');
+  assert.match(warning(base + '...' + next), /main.*bbbbbbb.*ccccccc/);
+  assert.match(warning(next + '...' + head), /v1.*aaaaaaa.*ccccccc/);
+  const colliding = head.slice(0, -1) + '3';
+  assert.ok(warning(base + '...' + colliding).includes(colliding));
 });
 
 test('release shortcut uses release metadata and only falls back to tags on 404', async () => {
@@ -478,6 +547,23 @@ test('sanitizeSafeHttpUrl and parseMarkdownAst prevent unsafe links and parse bl
   assert.equal(ast[2].text, 'const sum = 1 + 2;');
 });
 
+test('local Markdown preview recognizes matching backtick runs in inline code', () => {
+  const path = String.raw`C:\data\cache`;
+  const line = 'Use ```' + path + '``` or `` `CACHE_DIR` ``.';
+  assert.deepEqual(parseMarkdownAst(line)[0].children, [
+    { type: 'text', text: 'Use ' }, { type: 'code', text: path },
+    { type: 'text', text: ' or ' }, { type: 'code', text: '`CACHE_DIR`' },
+    { type: 'text', text: '.' }
+  ]);
+  assert.deepEqual(parseMarkdownAst('Use ``two` ticks')[0].children,
+    [{ type: 'text', text: 'Use ``two` ticks' }]);
+  const detail = 'Use ```command `name` here``` again.';
+  const report = compileCanonicalChangelog(parseAndValidateChangelog(JSON.stringify({ sections: { fixes: [{ detail }] } })));
+  assert.deepEqual(parseMarkdownAst(report).find(block => block.type === 'ul').items[0], [
+    { type: 'text', text: 'Use ' }, { type: 'code', text: 'command `name` here' }, { type: 'text', text: ' again.' }
+  ]);
+});
+
 test('pruneCacheEntries, parseRateLimitHeaders, and formatGitHubError behave as expected', () => {
   const baseKey = buildCacheKey('acme', 'app', 'v1', 'v2', 'p1', 'zh-CN', false, {
     provider: { endpoint: 'https://api.example.com/v1/chat/completions', model: 'model-a' },
@@ -615,7 +701,7 @@ test('parseAndValidateChangelog enforces grounding, strips trailing commas, and 
   assert.ok(breakingPos > 0 && fixesPos > breakingPos && chorePos > fixesPos);
   assert.equal(compiled.includes('deadbeef'), false);
   assert.equal(compiled.includes('src/core.js'), false);
-  assert.match(compiled, /GitHub Compare API 单次仅返回前 250 \/ 280 条提交/);
+  assert.match(compiled, /GitHub Compare API 单次返回 250 \/ 280 条提交/);
   assert.ok(CHANGELOG_SECTION_ORDER.length === 6);
 
   const ast = parseMarkdownAst(compiled);
@@ -633,6 +719,40 @@ test('parseAndValidateChangelog enforces grounding, strips trailing commas, and 
   assert.match(fallbackCompiled, /# Changelog: acme\/widget \(v1\.0\.0 -> v1\.1\.0\)/);
   assert.match(fallbackCompiled, /Format Note: Model output did not match strict JSON/);
   assert.match(fallbackCompiled, /Something changed/);
+});
+
+test('rendered reports link only verified citations while raw Markdown and older cached reports stay readable', () => {
+  const { compileChangelogReport, linkReportCommits } = require('./github-ai-changelog.user.js');
+  const first = 'abc1234' + '1'.repeat(33);
+  const second = 'abc1234' + '2'.repeat(33);
+  const third = '1234567' + '3'.repeat(33);
+  const forged = '1234567' + '0'.repeat(33);
+  const payload = JSON.stringify({
+    summary: 'Ordinary `1234567` in a summary.',
+    sections: { features: [
+      { detail: 'First occurrence of `1234567`', commits: ['abc1234', first.slice(0, 8), '1234567', forged] },
+      { detail: 'An ordinary lookalike suffix （`1234567`）', commits: [] }
+    ] }
+  });
+  for (const language of ['zh-CN', 'zh-TW', 'en']) {
+    const grounding = { owner: 'org', repo: 'project', language, validShas: [first, second, third] };
+    const validated = parseAndValidateChangelog(payload, grounding);
+    assert.equal(validated.meta.droppedShasCount, 1);
+    const { markdown, commitLinks } = compileChangelogReport(validated, { grounding });
+    assert.deepEqual(commitLinks.map(({ sha }) => sha), [first, third]);
+    assert.doesNotMatch(markdown, /github\.com/);
+    assert.match(markdown, /`abc1234` · `abc12341` · `1234567`/);
+    assert.equal(linkReportCommits(markdown, undefined, 'org/project'), markdown);
+    assert.equal(linkReportCommits(markdown, commitLinks, undefined), markdown);
+    const rendered = linkReportCommits(markdown, commitLinks, 'org/project');
+    const [features] = parseMarkdownAst(rendered).filter((block) => block.type === 'ul');
+    const links = features.items[0].filter((token) => token.type === 'link');
+    assert.deepEqual(links.map((link) => link.href), [first, third].map((sha) => 'https://github.com/org/project/commit/' + sha));
+    assert.match(rendered, /Ordinary `1234567` in a summary/);
+    assert.match(rendered, /First occurrence of `1234567`/);
+    assert.match(rendered, /lookalike suffix （`1234567`）/);
+    assert.equal(linkReportCommits(markdown, commitLinks, 'https://example.invalid'), markdown);
+  }
 });
 
 test('extractStreamingChangelogPreview converts partial JSON into formatted Markdown without raw braces', () => {
@@ -857,6 +977,21 @@ test('generated content cannot change the diagnosis of a failed stream', () => {
   assert.match(formatAiError(200, '<html>proxy login</html>', prefix, '未收到有效响应'), /HTML/);
 });
 
+test('provider key origins match the actual HTTP destination, including implicit preset endpoints', () => {
+  const { providerEndpointOrigin } = require('./github-ai-changelog.user.js');
+  const origin = providerEndpointOrigin('openai', 'https://Example.com:443/v1?region=us');
+  assert.equal(origin, 'https://example.com');
+  assert.equal(providerEndpointOrigin('anthropic', 'https://example.com/anthropic'), origin);
+  for (const endpoint of ['http://example.com', 'https://example.com:8443', 'https://api.example.com']) {
+    assert.notEqual(providerEndpointOrigin('openai', endpoint), origin);
+  }
+  assert.equal(providerEndpointOrigin('openai', ''), new URL(PROVIDER_PRESETS.openai.endpoint).origin);
+  assert.equal(providerEndpointOrigin('anthropic', ''), new URL(PROVIDER_PRESETS.anthropic.endpoint).origin);
+  for (const invalid of ['https://', 'not a URL', 'file:///tmp/provider']) {
+    assert.equal(providerEndpointOrigin('openai', invalid), '');
+  }
+});
+
 test('model discovery uses the configured origin, protocol credentials and user-entered model namespace', () => {
   const { buildModelsRequest, modelIdsFromResponse } = require('./github-ai-changelog.user.js');
   const request = buildModelsRequest({ type: 'openai', endpoint: 'https://proxy.example/api/v1?region=us', apiKey: 'Bearer example' });
@@ -882,4 +1017,223 @@ test('input estimate covers actual system and user prompts after diff selection'
   }
   assert.match(full.userPrompt, /新内容/);
   assert.doesNotMatch(baseline.userPrompt, /新内容/);
+});
+
+test('cache validation binds both endpoints to full SHAs and separates paginated coverage', () => {
+  const { compareRevision, readCachedRevision } = require('./github-ai-changelog.user.js');
+  const base = 'b'.repeat(40);
+  const head = 'd'.repeat(40);
+  const response = { base_commit: { sha: base }, commits: [{ sha: 'a'.repeat(40) }, { sha: head }] };
+  assert.equal(compareRevision('v1', 'main'), '');
+  assert.equal(compareRevision(base.toUpperCase(), head), base + '...' + head);
+  assert.equal(compareRevision('v1', 'main', response), compareRevision(base, head));
+  assert.equal(compareRevision('v1', 'main', { ...response, commits: [{ sha: '1234567' }] }), '');
+  assert.equal(compareRevision('v1', 'main', { base_commit: { sha: base }, commits: [], status: 'identical' }), base + '...' + base);
+  assert.equal(compareRevision('v1', 'main', { base_commit: { sha: base }, commits: [], status: 'behind', merge_base_commit: { sha: head } }), base + '...' + head);
+  const revision = base + '...' + head;
+  assert.equal(readCachedRevision({ revision }), revision);
+  for (const invalid of [undefined, [revision], 12, {}, base, base + '...abc', revision + '...extra']) {
+    assert.equal(readCachedRevision({ revision: invalid }), '');
+  }
+  const args = ['acme', 'repo', 'v1', 'main', 'service', 'en', true];
+  assert.notEqual(buildCacheKey(...args), buildCacheKey(...args, { allCommits: true }));
+});
+
+test('flow templates validate fixed node slots and serialize only normalized labels and predefined edges', () => {
+  const { normalizeFlowDiagram, flowEdges, flowchartMermaid } = require('./github-ai-changelog.user.js');
+  const samples = ['Read [v2] "settings"', 'literal `code` #quot; &amp; &#34;', 'C# & C++\nversion | 2'];
+  const normalized = normalizeFlowDiagram({ kind: 'sequence', labels: samples });
+  assert.deepEqual(normalized.labels, [samples[0], samples[1], 'C# & C++ version | 2']);
+  assert.deepEqual(normalizeFlowDiagram(normalized), normalized);
+  const special = normalizeFlowDiagram({ kind: 'sequence', labels: ['**title** or _title_', '$$fee$$ / $5', '&copy / %%{init}'] });
+  assert.deepEqual(special.labels, ['**title** or _title_', '$$fee$$ / $5', '&copy / %%{init}']);
+  const plain = { kind: 'sequence', labels: ['Read', 'Save', 'Finish'] };
+  assert.deepEqual(flowchartMermaid(plain, 'en').split('\n'), [
+    'flowchart TD', ...plain.labels.map((label, index) => `  n${index}["${label}"]`), '  n0 --> n1', '  n1 --> n2'
+  ]);
+  for (const [kind, count] of [['sequence', 3], ['beforeAfter', 4], ['decision', 4]]) {
+    const labels = ['起点', 'end', '保存 😀', '关闭'].slice(0, count);
+    for (const language of ['zh-CN', 'zh-TW', 'en']) {
+      const source = flowchartMermaid({ kind, labels }, language);
+      assert.equal(source.split('\n').length, 1 + count + flowEdges(kind, language).length);
+      for (const edge of flowEdges(kind, language)) assert.ok(edge.from < count && edge.to < count);
+    }
+    assert.equal(flowchartMermaid({ kind, labels: labels.slice(1) }, 'en'), '');
+  }
+  for (const kind of ['unknown', 'toString', ['sequence']]) {
+    assert.equal(normalizeFlowDiagram({ kind, labels: samples }), null);
+  }
+  for (const label of [undefined, 5, '', '   ', '\u200d', '\ud800', '\u0000', '\u202e', '🦋'.repeat(49)]) {
+    assert.equal(normalizeFlowDiagram({ kind: 'sequence', labels: ['开始', label, '完成'] }), null);
+  }
+  assert.ok(normalizeFlowDiagram({kind:'sequence', labels:['开始','🦋'.repeat(48),'完成']}));
+});
+
+test('flow labels retain literal values in the report, cache and text-only Release', () => {
+  const { compileChangelogReport, extractReleaseNotes, restoreCachedChangelog } = require('./github-ai-changelog.user.js');
+  const sha = '3'.repeat(40);
+  const context = { grounding: { language: 'en', validShas: [sha] } };
+  const build = labels => {
+    const entry = { detail: 'Updated workflow', commits: [sha], flow: { kind: 'sequence', labels } };
+    return compileChangelogReport(parseAndValidateChangelog(JSON.stringify({ sections: { features: [entry] } }), context.grounding), context);
+  };
+  const labels = ['Set CACHE_DIR', 'Read C:\\data\\cache', 'Run `git`'];
+  const report = build(labels);
+  assert.deepEqual(report.flowDiagram.labels, labels);
+  const restored = restoreCachedChangelog({
+    markdown: report.markdown,
+    stats: { commitLinks: report.commitLinks, flowDiagram: report.flowDiagram }
+  });
+  assert.deepEqual(restored, { markdown: report.markdown, flowDiagram: report.flowDiagram });
+  const release = extractReleaseNotes(report.markdown, report.flowDiagram, false);
+  const steps = text => parseMarkdownAst(text).find(block => block.type === 'paragraph'
+    && block.children.some(token => token.text.includes(' → '))).children.filter(token => token.type === 'code').map(token => token.text);
+  assert.deepEqual(steps(release), labels);
+  assert.doesNotMatch(release, /flowchart TD/);
+  const fallback = build(['Start', 'Read <tag> and `key`', 'Finish']);
+  assert.equal(fallback.flowDiagram, null);
+  assert.deepEqual(steps(fallback.markdown), ['Start', 'Read <tag> and `key`', 'Finish']);
+  assert.doesNotMatch(fallback.markdown, /flowchart TD/);
+});
+
+test('a flow must cite a unique actual commit and a completed report admits at most one', () => {
+  const flow = { kind: 'beforeAfter', labels: ['start', 'old step', 'new step', 'end'] };
+  const valid = 'a111111' + '1'.repeat(33);
+  const other = 'a111111' + '2'.repeat(33);
+  const entry = commits => ({ detail: 'A documented process change', commits, flow });
+  const parse = (items, validShas) => parseAndValidateChangelog(
+    JSON.stringify({ summary: 'Summary', sections: { features: items } }), { validShas }
+  ).sections.features;
+  const actual = parse([entry(['a111111']), entry(['a111111' + '3'.repeat(33)]), entry([valid]), entry([other])], [valid, other]);
+  assert.deepEqual(actual.map(row => Boolean(row.flow)), [false, false, true, false]);
+  assert.deepEqual(actual[2].flow, flow);
+  assert.deepEqual(actual.map(row => row.detail), Array(4).fill('A documented process change'));
+  assert.equal(parse([entry(['a111111'])], [])[0].flow, undefined);
+  assert.equal(parse([entry(['a111111'])], ['a111111'])[0].flow, undefined);
+  assert.equal(parse([entry(['any text ' + valid])], [valid])[0].flow, undefined);
+  for (const language of ['en', 'zh-CN', 'zh-TW']) {
+    const { systemPrompt } = buildChangelogPromptContext({}, { language });
+    for (const kind of ['sequence', 'decision', 'beforeAfter']) assert.ok(systemPrompt.includes(kind));
+  }
+});
+
+test('the final flow, Release text, citations and restored report agree on the same Markdown', () => {
+  const { compileChangelogReport, extractReleaseNotes, linkReportCommits, restoreCachedChangelog } = require('./github-ai-changelog.user.js');
+  const sha = '1'.repeat(40);
+  const flow = { kind: 'beforeAfter', labels: ['选择范围', '重新获取', '使用预估', '完成报告'] };
+  const entries = [
+    { detail: '减少重复请求', commits: [sha], flow },
+    { detail: '保留独立提交引用', commits: [sha] }
+  ];
+  const context = { grounding: { owner: 'repo', repo: 'sample', language: 'zh-CN', validShas: [sha] } };
+  const doc = parseAndValidateChangelog(JSON.stringify({ summary: '新流程\r\n可复用快照', sections: { fixes: entries } }), context.grounding);
+  const report = compileChangelogReport(doc, context);
+  const diagrams = text => parseMarkdownAst(text).filter(block => block.type === 'codeblock' && block.lang === 'mermaid');
+  const fullGraph = diagrams(report.markdown);
+  assert.equal(fullGraph.length, 1);
+  assert.equal(report.markdown.indexOf('```mermaid'), report.flowDiagram.offset);
+  assert.match(report.markdown.slice(report.flowDiagram.offset), /^\x60{3}mermaid\nflowchart TD/);
+  assert.equal(report.commitLinks.length, 2);
+  const linked = linkReportCommits(report.markdown, report.commitLinks, 'repo/sample');
+  assert.equal(linked.split('https://github.com/repo/sample/commit/' + sha).length - 1, 2);
+  assert.deepEqual(diagrams(linked), fullGraph);
+  const cached = restoreCachedChangelog({ markdown: report.markdown, stats: { flowDiagram: report.flowDiagram, commitLinks: report.commitLinks } });
+  assert.deepEqual(cached, { markdown: report.markdown, flowDiagram: report.flowDiagram });
+  assert.deepEqual(diagrams(extractReleaseNotes(cached.markdown, cached.flowDiagram)), fullGraph);
+  const textOnly = extractReleaseNotes(cached.markdown, cached.flowDiagram, false);
+  assert.deepEqual(diagrams(textOnly), []);
+  assert.match(textOnly, /升级前.*重新获取.*升级后.*使用预估/);
+  assert.match(textOnly, /保留独立提交引用/);
+  assert.doesNotMatch(textOnly, /flowchart TD/);
+  const missingEvidence = restoreCachedChangelog({ markdown: report.markdown, stats: { flowDiagram: report.flowDiagram } });
+  assert.equal(missingEvidence.flowDiagram, null);
+  assert.deepEqual(diagrams(missingEvidence.markdown), []);
+  assert.deepEqual(diagrams(compileChangelogReport(doc, context, { isStreaming: true }).markdown), []);
+});
+
+test('old cache, corrupt flow metadata and ordinary model code stay readable without an active diagram', () => {
+  const { compileChangelogReport, restoreCachedChangelog } = require('./github-ai-changelog.user.js');
+  const example = ['```mermaid', 'flowchart TD', '  A --> B', '```'].join('\n');
+  const markdown = '步骤说明\n\n' + example;
+  for (const flowDiagram of [undefined, { kind: 'unknown', language: 'en', labels: [], offset: 6 },
+    { kind: 'sequence', language: 'en', labels: ['A', 'B', 'C'], offset: markdown.indexOf('```') }]) {
+    const restored = restoreCachedChangelog({ markdown, stats: { flowDiagram } });
+    assert.equal(restored.flowDiagram, null);
+    assert.match(restored.markdown, /步骤说明/);
+    assert.equal(parseMarkdownAst(restored.markdown).find(block => block.type === 'codeblock').lang, 'text');
+  }
+  const fallback = parseAndValidateChangelog(example);
+  const report = compileChangelogReport(fallback);
+  assert.equal(report.flowDiagram, null);
+  const literal = parseMarkdownAst(report.markdown).find(block => block.type === 'codeblock');
+  assert.deepEqual(literal, { type: 'codeblock', lang: 'text', text: 'flowchart TD\n  A --> B' });
+});
+
+test('fallback and cached Markdown preserve inline code and nested examples while deactivating diagram blocks', () => {
+  const { compileChangelogReport, restoreCachedChangelog } = require('./github-ai-changelog.user.js');
+  const inline = 'The installer uses ```C:\\data\\cache``` and ```A&B``` by default.';
+  const sample = ['~~~~markdown', '```mermaid', 'example contents', '```', '~~~~'].join('\n');
+  const raw = [inline, '', sample, '', '> - ```mermaid', '>   diagram contents', '>   ```'].join('\n');
+  const expected = raw.replace('> - ```mermaid', '> - ```text');
+  const report = compileChangelogReport(parseAndValidateChangelog(raw));
+  assert.equal(extractReleaseNotes(report.markdown), expected);
+  assert.equal(restoreCachedChangelog({ markdown: raw }).markdown, expected);
+  assert.equal(extractReleaseNotes(report.markdown, null, false), expected);
+  const cases = [
+    [['    ```mermaid', '    literal indented example', '    ```'], ['```mermaid', 'external diagram', '```']],
+    [['  ~~~~md', '```mermaid', '  ~~~~'], ['```mermaid', 'external diagram', '```']],
+    [['> ~~~~md', '>```mermaid', '> ~~~~'], ['>```mermaid', '> external diagram', '> ```']],
+    [['- Example', '', '  ~~~~md', '   ```mermaid', '  ~~~~'], ['  ```mermaid', '  external diagram', '  ```']],
+    [['> - ~~~~md', '>  ', '>   ```mermaid', '>   ~~~~'], ['```mermaid', 'external diagram', '```']]
+  ];
+  for (const [ordinary, diagram] of cases) {
+    const original = [...ordinary, '', ...diagram].join('\n');
+    const expectedLines = [...ordinary, '', diagram[0].replace('mermaid', 'text'), ...diagram.slice(1)];
+    assert.equal(restoreCachedChangelog({ markdown: original }).markdown, expectedLines.join('\n'));
+  }
+  const indentBeforeFence = '    ```mermaid\n    literal source\n\n```text\nseparate block\n```';
+  assert.deepEqual(parseMarkdownAst(indentBeforeFence), [
+    { type: 'codeblock', lang: '', text: '```mermaid\nliteral source' },
+    { type: 'codeblock', lang: 'text', text: 'separate block' }
+  ]);
+});
+
+test('structured code examples retain their language and body in full and Release Markdown', () => {
+  const { compileChangelogReport } = require('./github-ai-changelog.user.js');
+  for (const language of ['json', 'javascript', 'diff', 'c++']) {
+    const code = '{ "offline": true }';
+    const example = ['~~~' + language, code, '~~~'].join('\n');
+    const report = compileChangelogReport(parseAndValidateChangelog(JSON.stringify({
+      summary: 'Configuration changed', sections: { fixes: [{ detail: 'Example:\n' + example }] }
+    })));
+    for (const markdown of [report.markdown, extractReleaseNotes(report.markdown)]) {
+      assert.ok(markdown.includes(example), language);
+      assert.deepEqual(parseMarkdownAst(markdown).filter(block => block.type === 'codeblock'), [{ type: 'codeblock', lang: language, text: code }]);
+    }
+  }
+});
+
+test('structured prose isolates code examples and raw HTML from the verified flow and later sections', () => {
+  const { compileChangelogReport, extractReleaseNotes, flowchartMermaid } = require('./github-ai-changelog.user.js');
+  const sha = 'a'.repeat(40);
+  const context = { grounding: { owner: 'acme', repo: 'app', language: 'en', validShas: [sha] } };
+  const flow = { kind: 'sequence', labels: ['Start', 'Save', 'Finish'] };
+  const unclosed = 'Example\n```mermaid\nflowchart LR';
+  const nested = 'Before\n~~~~text\n```mermaid\nnot a graph\n```\n~~~\n~~~~\nAfter';
+  for (const field of ['summary', 'title', 'detail']) {
+    for (const sample of [unclosed, nested, '~~~text\nunterminated', '<pre>unclosed', '<!-- unclosed']) {
+      const entry = { title: 'Verified issue', detail: 'A complete change', commits: [sha], flow };
+      const data = { summary: 'Summary', sections: { features: [entry], fixes: [{ detail: 'Later changes' }] } };
+      (field === 'summary' ? data : entry)[field] = sample;
+      const doc = parseAndValidateChangelog(JSON.stringify(data), context.grounding);
+      const report = compileChangelogReport(doc, context);
+      for (const markdown of [report.markdown, extractReleaseNotes(report.markdown, report.flowDiagram)]) {
+        assert.doesNotMatch(markdown, /<pre>|<!--/);
+        const blocks = parseMarkdownAst(markdown);
+        const diagrams = blocks.filter(block => block.type === 'codeblock' && block.lang === 'mermaid');
+        assert.deepEqual(diagrams.map(block => block.text), [flowchartMermaid(flow, 'en')]);
+        assert.ok(blocks.some(block => block.type === 'ul' && JSON.stringify(block.items).includes('Later changes')));
+      }
+    }
+  }
 });

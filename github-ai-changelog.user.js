@@ -35,7 +35,9 @@
   'use strict';
 
   const PREFS_STORE_NAME = 'githubAiChangelogPrefsV1';
-  const CACHE_STORE_NAME = 'githubAiChangelogCacheV6';
+  const CACHE_STORE_NAME = 'githubAiChangelogCacheV8';
+  // V7 could rewrite literal paths and cache reports under the wrong language.
+  const LEGACY_TEXT_CACHE_STORE_NAME = 'githubAiChangelogCacheV6';
   const MAX_CACHE_ENTRIES = 20;
   const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
   const DEFAULT_MAX_PATCH_CHARS = 36000;
@@ -386,6 +388,44 @@
     return `https://api.github.com/repos/${encOwner}/${encRepo}/compare/${encBase}...${encHead}`;
   }
 
+  async function completeCompareCommits(compareData, pinnedCompareUrl, requestPage, onProgress) {
+    const total = compareData?.total_commits;
+    if (!Number.isSafeInteger(total) || !Array.isArray(compareData.commits) || compareData.commits.length > total) {
+      throw new Error('GitHub 返回的对比提交数量无效，请重新获取对比范围。');
+    }
+    if (compareData.commits.length === total) return compareData;
+
+    const commitsBySha = new Map();
+    const pageUrl = new URL(pinnedCompareUrl);
+    const pageSize = 100;
+    pageUrl.searchParams.set('per_page', String(pageSize));
+    // The unpaginated list may omit early commits, so rebuild in page order from page 1.
+    for (let page = 1; commitsBySha.size < total; page += 1) {
+      pageUrl.searchParams.set('page', String(page));
+      const result = await requestPage(pageUrl.href);
+      const rows = result?.commits;
+      if (!Array.isArray(rows) || rows.length > pageSize || result.total_commits !== total) {
+        throw new Error('GitHub 提交分页与原对比范围不一致，请重新获取对比范围。');
+      }
+      const previousCount = commitsBySha.size;
+      for (const entry of rows) {
+        if (typeof entry?.sha !== 'string' || !/^[a-f0-9]{40}$/i.test(entry.sha)) {
+          throw new Error('GitHub 提交分页缺少有效的完整 SHA，请重新获取对比范围。');
+        }
+        commitsBySha.set(entry.sha.toLowerCase(), entry);
+      }
+      const count = commitsBySha.size;
+      if (count > total || count === previousCount || (rows.length < pageSize && count < total)) {
+        throw new Error(`GitHub 提交分页覆盖异常（${count} / ${total}），请重试或缩小对比范围。`);
+      }
+      onProgress?.(count, total);
+    }
+    if (!compareData.commits.every(entry => commitsBySha.has(String(entry?.sha).toLowerCase()))) {
+      throw new Error('GitHub 分页缺少原对比中的提交，请重新获取对比范围。');
+    }
+    return { ...compareData, commits: Array.from(commitsBySha.values()) };
+  }
+
   function buildLatestReleaseApiUrl(owner, repo) {
     const encOwner = encodeURIComponent(owner);
     const encRepo = encodeURIComponent(repo);
@@ -482,6 +522,22 @@
     return Boolean(report && repoFullName
       && report.repoFullName.toLowerCase() === repoFullName.toLowerCase()
       && report.base === base.trim() && report.head === head.trim());
+  }
+
+  function reportRangeWarning(report, repoFullName, base, head) {
+    if (!report) return '';
+    if (!reportMatchesRange(report, repoFullName, base, head)) {
+      return `当前显示的是 ${report.repoFullName}（${report.base} → ${report.head}）的报告。请为所选范围生成日志后再复制 Release 正文。`;
+    }
+    if (!report.revision || !report.latestRevision || report.revision === report.latestRevision) return '';
+    const latest = report.latestRevision.split('...');
+    const changes = [];
+    for (const [index, sha] of report.revision.split('...').entries()) {
+      if (sha === latest[index]) continue;
+      const length = sha.slice(0, 7) === latest[index].slice(0, 7) ? 40 : 7;
+      changes.push(`${index === 0 ? report.base : report.head} 已从 ${sha.slice(0, length)} 更新到 ${latest[index].slice(0, length)}`);
+    }
+    return `${changes.join('；')}。当前显示旧报告，请重新生成后再复制 Release 正文。`;
   }
 
   function isNoiseFile(filename) {
@@ -732,6 +788,13 @@
         `Rules: 1) Do NOT leave all sections empty; extract at least 1-5 concrete entries into features, fixes, or chore based on diffs. 2) Merge related commits into cohesive entries instead of parroting raw commit subjects. 3) Cite only real short SHAs from Commits; never invent changes. 4) Do NOT list class names, symbol names, file paths, headings, or stats. 5) Translate all text into natural ${resolvedLanguage.aiLanguageName}.`
       ];
     }
+    if (resolvedLanguage.templateLocale === 'zh-CN') {
+      systemLines.push('仅当提交能证实具体流程变化时，可在全篇一个条目上附 flow，并在该条目的 commits 中引用证据。格式为 {"kind":"sequence","labels":["步骤一","步骤二","步骤三"]}。beforeAfter 的标签依次为起点、升级前、升级后、终点；decision 为起点、判断、是的结果、否的结果。每个标签为不超过 48 字的简体中文短句。detail 需独立说明变化，证据不足则省略 flow。');
+    } else if (resolvedLanguage.templateLocale === 'zh-TW') {
+      systemLines.push('僅當提交能證實具體流程變化時，可在全篇一個條目上附 flow，並在該條目的 commits 引用依據。格式為 {"kind":"sequence","labels":["步驟一","步驟二","步驟三"]}。beforeAfter 的標籤依序為起點、升級前、升級後、終點；decision 為起點、判斷、是的結果、否的結果。每個標籤為不超過 48 字的繁體中文短句。detail 須獨立說明變化，依據不足則省略 flow。');
+    } else {
+      systemLines.push('Optionally attach flow to ONE entry when its cited commits establish a workflow change. Use {"kind":"sequence","labels":["First step","Second step","Third step"]}. For beforeAfter supply start, old step, new step, end. For decision supply start, question, yes result, no result. Keep labels in the output language, at most 48 characters each. Explain the change in detail as well. Omit flow without evidence.');
+    }
     if (customPrompt) {
       systemLines.push(`Extra instruction: ${customPrompt}`);
     }
@@ -927,6 +990,7 @@
     const normalized = [];
     const seen = new Set();
     let droppedCount = 0;
+    let hasVerifiedCommit = false;
 
     for (const rawItem of list) {
       const cleaned = String(rawItem || '').trim().replace(/^[`#([{]+|[`)\]}]+$/g, '').toLowerCase();
@@ -941,21 +1005,25 @@
       const token = shaMatch[1];
       let resolved = token.slice(0, 7);
       if (hasWhitelist) {
-        const matchedFull = validShas.find(
-          (fullSha) => fullSha.startsWith(token) || (token.length >= 7 && token.startsWith(fullSha.slice(0, 7)))
-        );
-        if (!matchedFull) {
+        const matches = validShas.filter((sha) => sha.startsWith(token));
+        if (!matches.length) {
           droppedCount += 1;
           continue;
         }
-        resolved = matchedFull.slice(0, 7);
+        if (cleaned === token && matches.length === 1 && /^[a-f0-9]{40}$/.test(matches[0])) {
+          hasVerifiedCommit = true;
+        }
+        const shortSha = matches[0].slice(0, 7);
+        // Preserve the supplied prefix if shortening it would select another commit.
+        const ambiguousShortSha = matches.length > 1 || validShas.some((sha) => sha !== matches[0] && sha.startsWith(shortSha));
+        resolved = ambiguousShortSha ? token : shortSha;
       }
       if (!seen.has(resolved)) {
         seen.add(resolved);
         normalized.push(resolved);
       }
     }
-    return { commits: normalized, droppedCount };
+    return { commits: normalized, droppedCount, hasVerifiedCommit };
   }
 
   function normalizeModuleRefs(rawModules) {
@@ -977,6 +1045,60 @@
       }
     }
     return normalized;
+  }
+
+  const FLOW_NODE_COUNTS = { sequence: 3, beforeAfter: 4, decision: 4 };
+  function normalizeFlowDiagram(flow) {
+    if (!flow || typeof flow.kind !== 'string' || !Object.hasOwn(FLOW_NODE_COUNTS, flow.kind)
+      || !Array.isArray(flow.labels) || flow.labels.length !== FLOW_NODE_COUNTS[flow.kind]) return null;
+    const labels = [];
+    for (const rawLabel of flow.labels) {
+      if (typeof rawLabel !== 'string') return null;
+      const text = rawLabel.replace(/\s+/gu, ' ').trim();
+      // Reject invisible-only labels, XML-invalid characters and directional overrides.
+      if (!text || !/[^\p{M}\p{Cf}\s]/u.test(text) || /[\p{Cc}\p{Cs}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufffe\uffff]/u.test(text)
+        || [...text].length > 48) return null;
+      labels.push(text);
+    }
+    return { kind: flow.kind, labels };
+  }
+
+  function flowEdges(kind, language) {
+    const before = language === 'en' ? 'Before' : language === 'zh-TW' ? '升級前' : '升级前';
+    const after = language === 'en' ? 'After' : language === 'zh-TW' ? '升級後' : '升级后';
+    switch (kind) {
+      case 'sequence': return [{ from: 0, to: 1, label: '' }, { from: 1, to: 2, label: '' }];
+      case 'beforeAfter': return [
+        { from: 0, to: 1, label: before }, { from: 0, to: 2, label: after },
+        { from: 1, to: 3, label: '' }, { from: 2, to: 3, label: '' }
+      ];
+      case 'decision': return [
+        { from: 0, to: 1, label: '' },
+        { from: 1, to: 2, label: language === 'en' ? 'Yes' : '是' },
+        { from: 1, to: 3, label: language === 'en' ? 'No' : '否' }
+      ];
+      default: return [];
+    }
+  }
+
+  function flowchartMermaid(flow, language) {
+    const diagram = normalizeFlowDiagram(flow);
+    if (!diagram) return '';
+    const lines = ['flowchart TD'];
+    for (const [index, label] of diagram.labels.entries()) {
+      // Mermaid 10 HTML labels interpret these even after decoding numeric entities.
+      if (/<[a-z!/?]|&(?:[a-z]|#)|fa[bklrs]?:fa-[\w-]+/i.test(label)) return '';
+      // Use Mermaid's Markdown strings for escaped labels. Its v10 SVG text renderer
+      // displays entities in ordinary quoted strings as literal character codes.
+      const simple = /^[\p{L}\p{M}\p{N}]+(?:(?:[ ./_-]|:?\\)[\p{L}\p{M}\p{N}]+)*$/u.test(label);
+      const encoded = simple ? label : label.replace(/[!-/:-@\[-`{-~]/gu, mark => '#' + mark.charCodeAt(0) + ';');
+      const literal = encoded === label ? label : '`' + encoded + '`';
+      lines.push(`  n${index}["${literal}"]`);
+    }
+    for (const { from, to, label } of flowEdges(diagram.kind, language)) {
+      lines.push(`  n${from} -->${label ? '|' + label + '|' : ''} n${to}`);
+    }
+    return lines.join('\n');
   }
 
   function normalizeSectionEntry(rawEntry, validShas) {
@@ -1028,12 +1150,14 @@
     }
     const shaResult = normalizeCommitRefs(rawEntry.commits || rawEntry.commit || rawEntry.shas || rawEntry.sha, validShas);
     const modules = normalizeModuleRefs(rawEntry.modules || rawEntry.files || rawEntry.scope);
+    const flow = shaResult.hasVerifiedCommit && normalizeFlowDiagram(rawEntry.flow);
     return [{
       entry: {
         title,
         detail,
         commits: shaResult.commits,
-        modules
+        modules,
+        ...(flow ? { flow } : {})
       },
       droppedShasCount: shaResult.droppedCount
     }];
@@ -1050,9 +1174,14 @@
           const sections = createEmptySections();
           let droppedShasCount = 0;
           let itemCount = 0;
+          let hasFlow = false;
 
           const appendEntryList = (bucketKey, entryList) => {
             for (const item of entryList) {
+              if (item.entry.flow) {
+                if (hasFlow) delete item.entry.flow;
+                hasFlow = true;
+              }
               sections[bucketKey].push(item.entry);
               droppedShasCount += item.droppedShasCount;
               itemCount += 1;
@@ -1110,11 +1239,9 @@
       }
     }
 
-    const cleanedFallback = String(rawOutput || '')
-      .trim()
-      .replace(/^```(?:markdown|md|json)?\s*/i, '')
-      .replace(/\s*```$/, '')
-      .trim();
+    const fallbackText = String(rawOutput || '').trim();
+    const wrapper = /^```(?:markdown|md|json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(fallbackText);
+    const cleanedFallback = wrapper ? wrapper[1].trim() : fallbackText;
 
     return {
       isStructured: false,
@@ -1272,7 +1399,214 @@
     };
   }
 
-  function compileCanonicalChangelog(doc, context = {}, options = {}) {
+  // Only the compiler may add an active Mermaid fence to an exported report.
+  function neutralizeMermaidFences(markdown) {
+    if (!/`{3}|~{3}/.test(markdown)) return markdown;
+    // Retain original line endings: cached citations use character offsets.
+    const lines = markdown.split(/(\r\n|\r|\n)/);
+    const quotePrefix = /^ {0,3}> ?/;
+    const listPrefix = /^( {0,3})([-+*]|\d{1,9}[.)])( +|$)/;
+    const containers = []; // Each entry is a blockquote or a list item's continuation indent.
+    let activeFence = '';
+    let inParagraph = false;
+    let htmlEnd = null;
+    for (let index = 0; index < lines.length; index += 2) {
+      const line = lines[index];
+      let padding = 0;
+      let content = line.replace(/\t/g, (_, offset) => {
+        const width = 4 - (offset + padding) % 4;
+        padding += width - 1;
+        return ' '.repeat(width);
+      });
+      let depth = 0;
+      for (const container of containers) {
+        if (container === 'quote') {
+          const quote = quotePrefix.exec(content);
+          if (!quote) break;
+          content = content.slice(quote[0].length);
+        } else {
+          if (!content.startsWith(' '.repeat(container)) && content.trim()) break;
+          content = content.slice(container);
+        }
+        depth++;
+      }
+      if (depth !== containers.length) {
+        containers.length = depth;
+        activeFence = '';
+        htmlEnd = null;
+        inParagraph = false;
+      }
+      if (activeFence) {
+        if (closesCodeFence(content, activeFence)) activeFence = '';
+        continue;
+      }
+      // Consume any newly opened containers. Four spaces outside a list are literal code.
+      while (!htmlEnd) {
+        const quote = quotePrefix.exec(content);
+        if (quote) {
+          containers.push('quote');
+          content = content.slice(quote[0].length);
+        } else {
+          const list = listPrefix.exec(content);
+          if (!list || (inParagraph && /^\d/.test(list[2]) && Number.parseInt(list[2], 10) !== 1)) break;
+          const indent = list[1].length + list[2].length + (list[3].length >= 1 && list[3].length <= 4 ? list[3].length : 1);
+          containers.push(indent);
+          content = content.slice(indent);
+        }
+        inParagraph = false;
+      }
+      const blockLine = content.replace(/^ {0,3}/, '');
+      htmlEnd ||= markdownHtmlBlockEnd(blockLine, inParagraph);
+      if (htmlEnd) {
+        if (htmlEnd.test(blockLine)) htmlEnd = null;
+        inParagraph = false;
+        continue;
+      }
+      const opening = CODE_FENCE_START.exec(blockLine);
+      if (!opening) {
+        inParagraph = Boolean(blockLine.trim()) && !/^(?: |#{1,6}(?: |$)|[-*_]{3,}$)/.test(blockLine);
+        continue;
+      }
+      const [, marker, info] = opening;
+      const language = info.trim().split(/\s+/, 1)[0];
+      if (/^mermaid\b/i.test(language) || /[&\\]/.test(language) || /^\{[^}]*\bmermaid\b/i.test(info.trim())) {
+        lines[index] = line.slice(0, line.indexOf(marker[0])) + marker + 'text';
+      }
+      activeFence = marker;
+      inParagraph = false;
+    }
+    return lines.join('');
+  }
+
+  // Fences in raw HTML examples have no effect on subsequent Markdown block boundaries.
+  function markdownHtmlBlockEnd(line, inParagraph) {
+    if (line[0] !== '<') return null;
+    if (/^<(?:pre|script|style|textarea)(?=[ >]|$)/i.test(line)) return /<\/(?:pre|script|style|textarea)>/i;
+    if (line.startsWith('<!--')) return /-->/;
+    if (line.startsWith('<?')) return /\?>/;
+    if (line.startsWith('<![CDATA[')) return /\]\]>/;
+    if (/^<![A-Za-z]/.test(line)) return />/;
+    if (/^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?: |\/?>|$)/i.test(line)) return /^ *$/;
+    if (!inParagraph && (/^<\/[A-Za-z][A-Za-z\d-]* *> *$/.test(line)
+      || /^<[A-Za-z][A-Za-z\d-]*(?: +[A-Za-z_:][\w.:-]*(?: *= *(?:"[^"]*"|'[^']*'|[^ '"=<>`]+))?)* *\/?> *$/.test(line))) return /^ *$/;
+    return null;
+  }
+
+  // A backtick in the info string rules out a backtick fence (including inline code spans).
+  const CODE_FENCE_START = /^(`{3,}(?!`)(?=[^`]*$)|~{3,})([\s\S]*)$/;
+  const EXAMPLE_LANGUAGES = new Set((
+    'bash c c# c++ clojure cmake cpp cs csharp css csv dart diff dockerfile go graphql groovy haskell html ini '
+    + 'java javascript js json jsonc jsx kotlin kt lua markdown md objc objective-c perl php plaintext powershell '
+    + 'properties py python r rb ruby rs rust scala scss sh shell sql swift text toml ts tsx typescript xml yaml yml zsh'
+  ).split(' '));
+
+  function closesCodeFence(line, marker) {
+    const closing = /^ {0,3}(`+|~+)[ \t]*$/.exec(line);
+    return Boolean(closing && closing[1][0] === marker[0] && closing[1].length >= marker.length);
+  }
+
+  const CODE_INDENT = /^(?: {4}| {0,3}\t)/;
+
+  function readIndentedCode(lines, start) {
+    const body = [];
+    let index = start;
+    while (index < lines.length && (!lines[index].trim() || CODE_INDENT.test(lines[index]))) {
+      body.push(lines[index++].replace(CODE_INDENT, ''));
+    }
+    while (body.length && !body[body.length - 1].trim()) body.pop();
+    return { text: body.join('\n'), next: index };
+  }
+
+  function structuredProse(value, allowBlocks = true) {
+    const source = String(value || '').replace(/\r\n?/g, '\n');
+    const escapeText = line => line.replace(/(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)|`{3,}|~{3,}|</g, (token, codeTicks, codeText) => {
+      if (token === '<') return '&lt;';
+      if (/^`{3,}$/.test(token)) return '&#96;'.repeat(token.length);
+      if (/^~{3,}$/.test(token)) return '&#126;'.repeat(token.length);
+      // Surrounding Markdown can change which backtick starts a code span.
+      if (codeTicks && /<[a-z!/?]/i.test(codeText)) return codeText.replace(/</g, '&lt;').replace(/`/g, '&#96;');
+      return token;
+    });
+    if (!allowBlocks) return escapeText(source.replace(/\n/g, ' '));
+    const lines = source.split('\n');
+    const output = [];
+    for (let index = 0; index < lines.length; index++) {
+      if (CODE_INDENT.test(lines[index]) && lines[index].trim() && (index === 0 || !lines[index - 1].trim())) {
+        const code = readIndentedCode(lines, index);
+        // Lift the example out of the enclosing report list without exposing any literal fences inside it.
+        const runs = code.text.match(/^ {0,3}~{3,}/gm) || [];
+        const marker = '~'.repeat(runs.reduce((length, run) => Math.max(length, run.trim().length + 1), 3));
+        output.push('', '', marker, code.text, marker, '', '');
+        index = code.next - 1;
+        continue;
+      }
+      const opening = CODE_FENCE_START.exec(lines[index].replace(/^ {0,3}/, ''));
+      if (!opening) {
+        output.push(escapeText(lines[index]));
+        continue;
+      }
+      // Bound model-supplied examples to their field even when the closer is missing.
+      const marker = opening[1];
+      const language = opening[2].trim();
+      output.push('', '', marker + (!language || EXAMPLE_LANGUAGES.has(language.toLowerCase()) ? language : 'text'));
+      while (++index < lines.length && !closesCodeFence(lines[index], marker)) {
+        output.push(lines[index]);
+      }
+      output.push(marker, '', '');
+    }
+    return output.join('\n');
+  }
+
+  function flowMarkdownBlock(flow) {
+    const source = flowchartMermaid(flow, flow?.language);
+    return source ? '```mermaid\n' + source + '\n```' : '';
+  }
+
+  function flowDescription(flow) {
+    // Model labels are literal text, including Markdown punctuation and paths.
+    const labels = flow.labels.map(label => {
+      const runs = label.match(/`+/g) || [];
+      const marker = '`'.repeat(1 + Math.max(0, ...runs.map(run => run.length)));
+      const padding = label.startsWith('`') || label.endsWith('`') ? ' ' : '';
+      return marker + padding + label + padding + marker;
+    });
+    if (flow.kind === 'sequence') return labels.join(' → ');
+    const [start, next, third, last] = labels;
+    const branches = flowEdges(flow.kind, flow.language).filter(edge => edge.label);
+    const paths = flow.kind === 'decision' ? [[third], [last]] : [[next, last], [third, last]];
+    const prefix = flow.kind === 'decision' ? start + ' → ' + next : start;
+    const separator = flow.language === 'en' ? ': ' : '：';
+    return prefix + ' — ' + branches.map((edge, index) =>
+      edge.label + separator + paths[index].join(' → ')).join(' / ');
+  }
+
+  function matchingFlowBlock(markdown, flow) {
+    if (!Number.isInteger(flow?.offset) || flow.offset < 1 || markdown[flow.offset - 1] !== '\n') return '';
+    if (!['en', 'zh-CN', 'zh-TW'].includes(flow.language)) return '';
+    const block = flowMarkdownBlock(flow);
+    if (!block || !markdown.startsWith(block, flow.offset)) return '';
+    const end = flow.offset + block.length;
+    return end === markdown.length || markdown[end] === '\n' ? block : '';
+  }
+
+  // Validate cached metadata and its exact fence before making it available to the preview or exports.
+  function restoreCachedChangelog(entry) {
+    const markdown = entry.markdown;
+    const flow = entry.stats?.flowDiagram;
+    const block = matchingFlowBlock(markdown, flow);
+    if (block && reportCitationLabel(markdown, flow.citation) && flow.citation.offset < flow.offset
+      && Array.isArray(entry.stats?.commitLinks)
+      && entry.stats.commitLinks.some(link => link?.offset === flow.citation.offset && link.sha === flow.citation.sha)) {
+      const prefix = markdown.slice(0, flow.offset);
+      const suffix = markdown.slice(flow.offset + block.length);
+      if (prefix === neutralizeMermaidFences(prefix) && suffix === neutralizeMermaidFences(suffix)) {
+        return { markdown, flowDiagram: flow };
+      }
+    }
+    return { markdown: neutralizeMermaidFences(markdown), flowDiagram: null };
+  }
+
+  function compileChangelogReport(doc, context = {}, options = {}) {
     const grounding = context.grounding || {};
     const stats = context.stats || {};
     const owner = grounding.owner || options.owner || '';
@@ -1284,33 +1618,39 @@
     const isStreaming = Boolean(options.isStreaming);
 
     const labels = CHANGELOG_SECTION_LABELS[language];
-    const lines = [];
+    let markdown = '';
+    const commitLinks = [];
+    let flowDiagram = null;
+    function appendLine(line) {
+      if (markdown) markdown += '\n';
+      markdown += neutralizeMermaidFences(line);
+    }
 
     if (language === 'en') {
-      lines.push(`# Changelog: ${owner}/${repo} (${base} -> ${head})`);
-      lines.push('');
-      lines.push(
+      appendLine(`# Changelog: ${owner}/${repo} (${base} -> ${head})`);
+      appendLine('');
+      appendLine(
         `> Range: \`${base}\` ... \`${head}\` · Commits: \`${stats.returnedCommits ?? 0}\`${stats.commitsTruncated ? ` / \`${stats.totalCommits}\`` : ''} · Files changed: \`${stats.listedFiles ?? 0}\` (\`+${stats.totalAdditions ?? 0}\` / \`-${stats.totalDeletions ?? 0}\`)`
       );
     } else if (language === 'zh-TW') {
-      lines.push(`# 變更日誌：${owner}/${repo} (${base} → ${head})`);
-      lines.push('');
-      lines.push(
+      appendLine(`# 變更日誌：${owner}/${repo} (${base} → ${head})`);
+      appendLine('');
+      appendLine(
         `> 對比範圍：\`${base}\` ... \`${head}\` · 提交：\`${stats.returnedCommits ?? 0}\`${stats.commitsTruncated ? ` / \`${stats.totalCommits}\`` : ''} 次 · 變更檔案：\`${stats.listedFiles ?? 0}\` 個（\`+${stats.totalAdditions ?? 0}\` / \`-${stats.totalDeletions ?? 0}\`）`
       );
     } else {
-      lines.push(`# 变更日志：${owner}/${repo} (${base} → ${head})`);
-      lines.push('');
-      lines.push(
+      appendLine(`# 变更日志：${owner}/${repo} (${base} → ${head})`);
+      appendLine('');
+      appendLine(
         `> 对比范围：\`${base}\` ... \`${head}\` · 提交：\`${stats.returnedCommits ?? 0}\`${stats.commitsTruncated ? ` / \`${stats.totalCommits}\`` : ''} 次 · 变更文件：\`${stats.listedFiles ?? 0}\` 个（\`+${stats.totalAdditions ?? 0}\` / \`-${stats.totalDeletions ?? 0}\`）`
       );
     }
 
     if (doc && doc.isStructured) {
-      lines.push('');
-      lines.push(language === 'en' ? '## Summary' : language === 'zh-TW' ? '## 概覽' : '## 概览');
-      lines.push(
-        doc.summary || (
+      appendLine('');
+      appendLine(language === 'en' ? '## Summary' : language === 'zh-TW' ? '## 概覽' : '## 概览');
+      appendLine(
+        structuredProse(doc.summary) || (
           isStreaming
             ? (language === 'en' ? 'Generating summary...' : language === 'zh-TW' ? '正在產生概覽...' : '正在生成概览...')
             : (language === 'en' ? 'No summary provided.' : language === 'zh-TW' ? '暫無概覽說明。' : '暂无概览说明。')
@@ -1323,56 +1663,85 @@
         if (items.length === 0) {
           continue;
         }
-        lines.push('');
-        lines.push(`## ${labels[sectionKey]}`);
+        appendLine('');
+        appendLine(`## ${labels[sectionKey]}`);
         for (const item of items) {
           if (!item) {
             continue;
           }
-          const refs = (item.commits || []).map((sha) => `\`${sha}\``);
-          const suffix = refs.length > 0
-            ? (language === 'en' ? ` (${refs.join(' · ')})` : `（${refs.join(' · ')}）`)
-            : '';
-          if (item.title && item.detail) {
-            lines.push(language === 'en'
-              ? `- **${item.title}**: ${item.detail}${suffix}`
-              : `- **${item.title}**：${item.detail}${suffix}`);
-          } else if (item.title) {
-            lines.push(`- **${item.title}**${suffix}`);
+          const title = structuredProse(item.title, false);
+          const detail = structuredProse(item.detail);
+          if (title && detail) {
+            appendLine(language === 'en'
+              ? `- **${title}**: ${detail}`
+              : `- **${title}**：${detail}`);
+          } else if (title) {
+            appendLine(`- **${title}**`);
           } else {
-            lines.push(`- ${item.detail}${suffix}`);
+            appendLine(`- ${detail}`);
+          }
+          const previousLinkCount = commitLinks.length;
+          if (item.commits?.length) {
+            markdown += language === 'en' ? ' (' : '（';
+            for (const [index, sha] of item.commits.entries()) {
+              if (index) markdown += ' · ';
+              if (!isStreaming) {
+                const matches = grounding.validShas?.filter((fullSha) => fullSha.startsWith(sha));
+                if (matches?.length === 1 && /^[0-9a-f]{40}$/.test(matches[0])) {
+                  commitLinks.push({ offset: markdown.length, sha: matches[0] });
+                }
+              }
+              markdown += '`' + sha + '`';
+            }
+            markdown += language === 'en' ? ')' : '）';
+          }
+          if (!isStreaming && !flowDiagram && item.flow && commitLinks.length > previousLinkCount) {
+            const flow = normalizeFlowDiagram(item.flow);
+            if (flow) {
+              const candidate = { ...flow, language, citation: commitLinks[previousLinkCount] };
+              // A plain explanation travels with the image even in readers without Mermaid support.
+              appendLine('');
+              appendLine(flowDescription(candidate));
+              const block = flowMarkdownBlock(candidate);
+              if (block) {
+                appendLine('');
+                flowDiagram = { ...candidate, offset: markdown.length + 1 };
+                markdown += '\n' + block;
+              }
+              appendLine('');
+            }
           }
           renderedItems += 1;
         }
       }
 
       if (!isStreaming && !doc.summary && renderedItems === 0) {
-        lines.push('');
-        lines.push(language === 'en'
+        appendLine('');
+        appendLine(language === 'en'
           ? '_No structured changelog entries were extracted for this range._'
           : language === 'zh-TW'
             ? '_本次對比未擷取到可歸類的有效變更項目。_'
             : '_本次对比未提取到可归类的有效变更条目。_');
       } else if (!isStreaming && renderedItems === 0) {
-        lines.push('');
-        lines.push(language === 'en'
+        appendLine('');
+        appendLine(language === 'en'
           ? '_No specific category entries were extracted by the model (click "Regenerate" or try another model in Settings)._'
           : language === 'zh-TW'
             ? '_本次對比模型未提煉出分類變更項目（可點擊「重新產生」或在設定中切換模型）。_'
             : '_本次对比模型未提炼出分类变更条目（可点击「重新生成」或在设置中切换模型）。_');
       }
     } else {
-      lines.push('');
+      appendLine('');
       if (!isStreaming) {
-        lines.push(language === 'en'
+        appendLine(language === 'en'
           ? '> Format Note: Model output did not match strict JSON; wrapped into the standard framework.'
           : language === 'zh-TW'
             ? '> 格式說明：模型未按嚴格 JSON 輸出，已按標準框架兜底排版。'
             : '> 格式说明：模型未按严格 JSON 输出，已按标准框架兜底排版。');
-        lines.push('');
+        appendLine('');
       }
       if (doc && doc.fallbackBody) {
-        lines.push(doc.fallbackBody);
+        appendLine(doc.fallbackBody);
       }
     }
 
@@ -1382,8 +1751,8 @@
         scopeParts.push(language === 'en'
           ? `GitHub Compare API capped returned commits at ${stats.returnedCommits} of ${stats.totalCommits}`
           : language === 'zh-TW'
-            ? `GitHub Compare API 單次僅回傳前 ${stats.returnedCommits} / ${stats.totalCommits} 筆提交`
-            : `GitHub Compare API 单次仅返回前 ${stats.returnedCommits} / ${stats.totalCommits} 条提交`);
+            ? `GitHub Compare API 單次回傳 ${stats.returnedCommits} / ${stats.totalCommits} 筆提交`
+            : `GitHub Compare API 单次返回 ${stats.returnedCommits} / ${stats.totalCommits} 条提交`);
       }
       if (stats.filesTruncated) {
         scopeParts.push(language === 'en'
@@ -1411,22 +1780,58 @@
             ? `基於介面回傳的全部 ${stats.returnedCommits ?? 0} 筆提交與 ${stats.includedPatchCount ?? 0} 個非雜訊程式碼 Diff`
             : `基于接口返回的全部 ${stats.returnedCommits ?? 0} 条提交与 ${stats.includedPatchCount ?? 0} 个非噪声代码 Diff`);
       }
-      lines.push('');
-      lines.push('---');
-      lines.push('');
-      lines.push(language === 'en'
+      appendLine('');
+      appendLine('---');
+      appendLine('');
+      appendLine(language === 'en'
         ? `> Scope Note: ${scopeParts.join('; ')}.`
         : language === 'zh-TW'
           ? `> 資料範圍說明：${scopeParts.join('；')}。`
           : `> 数据范围说明：${scopeParts.join('；')}。`);
     }
 
-    return lines.join('\n');
+    return { markdown, commitLinks, flowDiagram };
   }
 
-  function extractReleaseNotes(markdownText) {
-    const source = String(markdownText || '').replace(/\r\n/g, '\n');
-    const lines = source.split('\n');
+  function compileCanonicalChangelog(doc, context, options) {
+    return compileChangelogReport(doc, context, options).markdown;
+  }
+
+  function reportCitationLabel(markdown, citation) {
+    if (!Number.isInteger(citation?.offset) || citation.offset < 0
+      || typeof citation.sha !== 'string' || !/^[0-9a-f]{40}$/.test(citation.sha)) return '';
+    const label = /^`([0-9a-f]{5,40})`/.exec(markdown.slice(citation.offset, citation.offset + 42));
+    return label && citation.sha.startsWith(label[1]) ? label[1] : '';
+  }
+
+  function linkReportCommits(markdown, commitLinks, repoFullName) {
+    if (!Array.isArray(commitLinks) || !commitLinks.length || !/^[\w.-]+\/[\w.-]+$/.test(repoFullName || '')) {
+      return markdown;
+    }
+    const fragments = [];
+    let cursor = 0;
+    for (const citation of commitLinks) {
+      const label = reportCitationLabel(markdown, citation);
+      if (!label || citation.offset < cursor) continue;
+      fragments.push(markdown.slice(cursor, citation.offset), `[${label}](https://github.com/${repoFullName}/commit/${citation.sha})`);
+      cursor = citation.offset + label.length + 2;
+    }
+    return fragments.join('') + markdown.slice(cursor);
+  }
+
+  function extractReleaseNotes(markdownText, flowDiagram = null, includeFlow = true) {
+    let source = String(markdownText || '');
+    if (!includeFlow) {
+      const block = matchingFlowBlock(source, flowDiagram);
+      if (block) {
+        const before = source.slice(0, flowDiagram.offset).trimEnd();
+        const after = source.slice(flowDiagram.offset + block.length).trimStart();
+        source = before + '\n\n' + after;
+      } else {
+        source = neutralizeMermaidFences(source);
+      }
+    }
+    const lines = source.split(/\r?\n/);
     let start = 0;
     while (start < lines.length && !lines[start].trim()) {
       start += 1;
@@ -1537,6 +1942,15 @@
       parsed.pathname = pathname + '/v1/chat/completions';
     }
     return parsed.href;
+  }
+
+  function providerEndpointOrigin(type, rawEndpoint) {
+    try {
+      const url = new URL(normalizeEndpoint(type, rawEndpoint));
+      return ['http:', 'https:'].includes(url.protocol) ? url.origin : '';
+    } catch {
+      return '';
+    }
   }
 
   function isLocalOrPrivateEndpoint(endpointUrl) {
@@ -1814,7 +2228,8 @@
 
   function parseInlineTokens(text) {
     const tokens = [];
-    const pattern = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*\n]+\*|\[[^\]]+\]\([^)]+\))/g;
+    // An inline code span closes at a run of exactly as many backticks as its opener.
+    const pattern = /(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*\n]+\*|\[[^\]]+\]\([^)]+\)/g;
     let lastIndex = 0;
     let match;
 
@@ -1823,8 +2238,10 @@
         tokens.push({ type: 'text', text: text.slice(lastIndex, match.index) });
       }
       const segment = match[0];
-      if (segment.startsWith('`') && segment.endsWith('`')) {
-        tokens.push({ type: 'code', text: segment.slice(1, -1) });
+      if (match[1]) {
+        const literal = match[2].replace(/\n/g, ' ');
+        const hasPadding = literal.startsWith(' ') && literal.endsWith(' ') && /[^ ]/.test(literal);
+        tokens.push({ type: 'code', text: hasPadding ? literal.slice(1, -1) : literal });
       } else if (segment.startsWith('**') && segment.endsWith('**')) {
         tokens.push({ type: 'strong', children: parseInlineTokens(segment.slice(2, -2)) });
       } else if (segment.startsWith('~~') && segment.endsWith('~~')) {
@@ -1863,11 +2280,18 @@
         continue;
       }
 
-      if (trimmed.startsWith('```')) {
-        const lang = trimmed.slice(3).trim();
+      if (CODE_INDENT.test(line)) {
+        const code = readIndentedCode(lines, index);
+        blocks.push({ type: 'codeblock', lang: '', text: code.text });
+        index = code.next;
+        continue;
+      }
+      const fence = CODE_FENCE_START.exec(line.replace(/^ {0,3}/, ''));
+      if (fence) {
+        const lang = fence[2].trim();
         const codeLines = [];
         index += 1;
-        while (index < lines.length && !lines[index].trim().startsWith('```')) {
+        while (index < lines.length && !closesCodeFence(lines[index], fence[1])) {
           codeLines.push(lines[index]);
           index += 1;
         }
@@ -1930,7 +2354,7 @@
         const current = lines[index].trim();
         if (
           !current
-          || current.startsWith('```')
+          || CODE_FENCE_START.test(lines[index].replace(/^ {0,3}/, ''))
           || /^(#{1,6})\s+/.test(current)
           || /^([-*_])\1{2,}$/.test(current)
           || current.startsWith('>')
@@ -1979,14 +2403,30 @@
       `${providerType}|${endpoint}|${model}`,
       String(maxPatchChars),
       hashString(customPrompt)
-    ].join('::');
+    ].concat(options.allCommits ? ['all-commits'] : []).join('::');
   }
 
   function isCacheEntryFresh(entry, now = Date.now()) {
-    if (!entry || !entry.markdown || !Number.isFinite(Number(entry.updatedAt))) {
+    if (!entry || typeof entry.markdown !== 'string' || !entry.markdown || !Number.isFinite(Number(entry.updatedAt))) {
       return false;
     }
     return Number(now) - Number(entry.updatedAt) < CACHE_TTL_MS;
+  }
+
+  function readCachedRevision(entry) {
+    const revision = entry?.revision;
+    return typeof revision === 'string' && /^[0-9a-f]{40}\.\.\.[0-9a-f]{40}$/.test(revision) ? revision : '';
+  }
+
+  // The unpaginated Compare response ends with the latest commit of the comparison.
+  function compareRevision(base, head, compareData) {
+    const baseSha = compareData?.base_commit?.sha || base;
+    // When the head is an ancestor of the base, it is the merge base and has no commits in this range.
+    const commonHead = compareData?.status === 'identical' ? baseSha
+      : compareData?.status === 'behind' ? compareData.merge_base_commit?.sha : '';
+    const headSha = compareData?.commits?.at(-1)?.sha || commonHead || head;
+    return /^[a-f0-9]{40}$/i.test(baseSha) && /^[a-f0-9]{40}$/i.test(headSha)
+      ? `${baseSha.toLowerCase()}...${headSha.toLowerCase()}` : '';
   }
 
   function formatCacheAge(updatedAt, now = Date.now()) {
@@ -2205,9 +2645,9 @@
     GM_setValue(PREFS_STORE_NAME, settings);
   }
 
-  function loadCache() {
+  function loadCache(storeName = CACHE_STORE_NAME) {
     try {
-      const raw = GM_getValue(CACHE_STORE_NAME, {});
+      const raw = GM_getValue(storeName, {});
       return raw && typeof raw === 'object' ? raw : {};
     } catch (_err) {
       return {};
@@ -2219,6 +2659,8 @@
     current[cacheKey] = {
       markdown: entry.markdown,
       stats: entry.stats,
+      revision: entry.revision,
+      etag: entry.etag,
       updatedAt: Date.now()
     };
     GM_setValue(CACHE_STORE_NAME, pruneCacheEntries(current));
@@ -2348,7 +2790,8 @@
   function renderInlineTokensToNode(parentNode, tokens) {
     for (const token of tokens) {
       if (token.type === 'text') {
-        parentNode.appendChild(document.createTextNode(token.text));
+        parentNode.appendChild(document.createTextNode(token.text.replace(/&lt;|&#96;|&#126;/g,
+          entity => ({ '&lt;': '<', '&#96;': '`', '&#126;': '~' })[entity])));
       } else if (token.type === 'code') {
         const codeEl = document.createElement('code');
         codeEl.textContent = token.text;
@@ -2376,11 +2819,61 @@
     }
   }
 
-  function renderMarkdownSafely(container, markdownText) {
+  function createFlowFigure(flow, language) {
+    const rows = {
+      sequence: [[0], [1], [2]],
+      decision: [[0], [1], [2, 3]],
+      beforeAfter: [[0], [1, 2], [3]]
+    }[flow.kind];
+    const edges = flowEdges(flow.kind, language);
+    const description = edges.map(({ from, to, label }) =>
+      [flow.labels[from], label, flow.labels[to]].filter(Boolean).join(' → ')).join(' / ');
+    const figure = createEl('figure', { className: 'flow-figure', role: 'img', 'aria-label': description });
+    const svgNamespace = 'http://www.w3.org/2000/svg';
+    for (const [index, row] of rows.entries()) {
+      if (index > 0) {
+        const previous = rows[index - 1];
+        const connector = document.createElementNS(svgNamespace, 'svg');
+        connector.setAttribute('class', 'flow-connector');
+        connector.setAttribute('viewBox', '0 0 100 22');
+        connector.setAttribute('preserveAspectRatio', 'none');
+        connector.setAttribute('aria-hidden', 'true');
+        for (const { from, to } of edges.filter(edge => row.includes(edge.to))) {
+          const start = 100 * (previous.indexOf(from) + 0.5) / previous.length;
+          const end = 100 * (row.indexOf(to) + 0.5) / row.length;
+          const line = document.createElementNS(svgNamespace, 'path');
+          line.setAttribute('d', `M ${start} 0 V 11 H ${end} V 22`);
+          connector.appendChild(line);
+        }
+        figure.appendChild(connector);
+      }
+      const stage = createEl('div', { className: 'flow-row' });
+      for (const position of row) {
+        const branch = edges.find(edge => edge.to === position && edge.label);
+        const node = createEl('div', { className: 'flow-node' });
+        if (branch) node.appendChild(createEl('span', { className: 'flow-branch', text: branch.label }));
+        node.appendChild(document.createTextNode(flow.labels[position]));
+        stage.appendChild(node);
+      }
+      figure.appendChild(stage);
+    }
+    return figure;
+  }
+
+  function renderMarkdownSafely(container, markdownText, flowDiagram = null) {
     container.replaceChildren();
     const blocks = parseMarkdownAst(markdownText);
     if (blocks.length === 0) {
       return;
+    }
+    const flow = normalizeFlowDiagram(flowDiagram);
+    let flowBlock;
+    if (flow) {
+      const source = flowchartMermaid(flow, flowDiagram.language);
+      const candidates = blocks.filter(block => block.type === 'codeblock' && block.lang === 'mermaid' && block.text === source);
+      if (candidates.length === 1 && markdownText.includes('```mermaid\n' + source + '\n```')) {
+        flowBlock = candidates[0];
+      }
     }
     const fragment = document.createDocumentFragment();
     for (const block of blocks) {
@@ -2389,6 +2882,12 @@
         const headingEl = document.createElement(tagName);
         renderInlineTokensToNode(headingEl, block.children);
         fragment.appendChild(headingEl);
+      } else if (block === flowBlock) {
+        try {
+          fragment.appendChild(createFlowFigure(flow, flowDiagram.language));
+        } catch {
+          // The report already contains the same steps as text.
+        }
       } else if (block.type === 'codeblock') {
         const preEl = document.createElement('pre');
         const codeEl = document.createElement('code');
@@ -2883,6 +3382,49 @@
       overflow-x: auto;
     }
     .markdown-body pre code { padding: 0; background: transparent; font-size: 12px; }
+    .flow-figure {
+      max-width: 32rem;
+      margin: 12px auto;
+      padding: 12px 4px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface-subtle);
+    }
+    .flow-row {
+      display: grid;
+      grid-auto-flow: column;
+      grid-auto-columns: minmax(0, 1fr);
+      justify-items: center;
+    }
+    .flow-node {
+      position: relative;
+      width: min(calc(100% - 8px), 18rem);
+      display: grid;
+      align-content: center;
+      gap: 2px;
+      padding: 6px 8px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--fg);
+      font-size: 13px;
+      line-height: 1.45;
+      text-align: center;
+      overflow-wrap: anywhere;
+    }
+    .flow-connector { width: 100%; height: 22px; display: block; }
+    .flow-connector path { fill: none; stroke: var(--fg-muted); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+    .flow-row:not(:first-child) .flow-node::before {
+      content: '';
+      position: absolute;
+      bottom: calc(100% + 1px);
+      left: 50%;
+      transform: translateX(-50%);
+      border: 4px solid transparent;
+      border-top: 6px solid var(--fg-muted);
+      border-bottom: 0;
+    }
+    .flow-branch { color: var(--fg-muted); font-size: 12px; font-weight: 600; }
     .markdown-body blockquote {
       margin: 8px 0;
       padding: 2px 12px;
@@ -3104,13 +3646,18 @@
       viewMode: 'main',
       outputMode: 'rendered',
       editingProviderId: null,
+      providerKeyOrigin: '',
       markdown: '',
       stats: null,
       isGenerating: false,
       isEstimating: false,
       activeRequest: null,
       lastRange: null,
+      recoverableReport: null,
       rangeLookup: null,
+      estimate: null,
+      estimateGeneration: 0,
+      repoSession: 0,
       lastHref: '',
       lastTheme: ''
     };
@@ -3630,7 +4177,9 @@
       });
       const generateBtn = createEl('button', { type: 'button', className: 'btn btn-primary', text: '生成变更日志' });
       const estimateBtn = createEl('button', { type: 'button', className: 'btn btn-sm', text: '预估输入', title: '根据 GitHub 对比数据预估输入大小' });
+      const estimateHint = createEl('div', { className: 'hint hidden', role: 'status' });
       const regenerateBtn = createEl('button', { type: 'button', className: 'btn hidden', text: '重新生成' });
+      const restoreReportBtn = createEl('button', { type: 'button', className: 'btn btn-sm hidden', text: '恢复上次完整报告' });
       const abortBtn = createEl('button', { type: 'button', className: 'btn btn-danger hidden', text: '停止生成' });
       const latestTagBtn = createEl('button', {
         type: 'button',
@@ -3641,6 +4190,7 @@
       });
       const refreshRefsBtn = createEl('button', { type: 'button', className: 'btn btn-sm', text: '刷新引用' });
       const commitsOnlyCheckbox = createEl('input', { type: 'checkbox' });
+      const allCommitsCheckbox = createEl('input', { type: 'checkbox' });
       const refsHint = createEl('div', { className: 'hint', text: '正在读取仓库 Tags 与分支...' });
       const statusBanner = createEl('div', { className: 'banner hidden' });
       const statsBar = createEl('div', { className: 'stats-bar hidden' });
@@ -3648,6 +4198,10 @@
       const modeRenderedBtn = createEl('button', { type: 'button', className: 'btn btn-sm', text: '渲染视图' });
       const modeRawBtn = createEl('button', { type: 'button', className: 'btn btn-sm', text: 'Markdown 原文' });
       const copyBtn = createEl('button', { type: 'button', className: 'btn btn-sm', disabled: true, text: '复制 Markdown' });
+      const includeReleaseFlow = createEl('input', { type: 'checkbox', checked: true });
+      const releaseFlowOption = createEl('label', { className: 'checkbox-label hidden' }, [
+        includeReleaseFlow, 'Release 正文包含流程图'
+      ]);
       const releaseCopyBtn = createEl('button', {
         type: 'button',
         className: 'btn btn-sm',
@@ -3699,19 +4253,24 @@
             ])
           ]),
           createEl('div', { className: 'row-between mt-10' }, [
-            createEl('div', { className: 'row' }, [generateBtn, regenerateBtn, abortBtn, estimateBtn, latestTagBtn, refreshRefsBtn]),
+            createEl('div', { className: 'row' }, [generateBtn, regenerateBtn, abortBtn, restoreReportBtn, estimateBtn, latestTagBtn, refreshRefsBtn]),
             createEl('label', { className: 'checkbox-label' }, [
               commitsOnlyCheckbox,
               '仅基于 Commit 摘要（跳过 Diff）'
+            ]),
+            createEl('label', { className: 'checkbox-label', title: '按需分页读取提交，可能增加 GitHub 请求和 AI 输入量' }, [
+              allCommitsCheckbox,
+              '超过 250 条时补齐提交'
             ])
           ]),
-          refsHint
+          refsHint,
+          estimateHint
         ]),
         statusBanner,
         statsBar,
         createEl('div', { className: 'row-between' }, [
           createEl('div', { className: 'row' }, [modeRenderedBtn, modeRawBtn]),
-          createEl('div', { className: 'row' }, [copyBtn, releaseCopyBtn, downloadBtn])
+          createEl('div', { className: 'row' }, [copyBtn, releaseCopyBtn, downloadBtn, releaseFlowOption])
         ]),
         reportRangeHint,
         createEl('div', { className: 'output-box' }, [emptyState, thinkingState, renderedOutput, rawOutput])
@@ -3888,17 +4447,22 @@
         refsHint,
         generateBtn,
         estimateBtn,
+        estimateHint,
         regenerateBtn,
+        restoreReportBtn,
         abortBtn,
         latestTagBtn,
         refreshRefsBtn,
         commitsOnlyCheckbox,
+        allCommitsCheckbox,
         statusBanner,
         statsBar,
         modeRenderedBtn,
         modeRawBtn,
         copyBtn,
         releaseCopyBtn,
+        includeReleaseFlow,
+        releaseFlowOption,
         reportRangeHint,
         downloadBtn,
         emptyState,
@@ -3986,19 +4550,30 @@
 
     function syncExportControls(els) {
       const report = state.lastRange;
+      els.restoreReportBtn.classList.toggle('hidden', state.isGenerating || !state.recoverableReport);
       const canExport = Boolean(state.markdown && report && !state.isGenerating);
-      const sameRange = reportMatchesRange(report, state.repo?.repoFullName, els.baseInput.value, els.headInput.value);
+      const notice = reportRangeWarning(report, state.repo?.repoFullName, els.baseInput.value, els.headInput.value);
       els.copyBtn.disabled = !canExport;
-      els.releaseCopyBtn.disabled = !canExport || !sameRange;
+      els.releaseCopyBtn.disabled = !canExport || Boolean(notice);
+      els.releaseFlowOption.classList.toggle('hidden', !canExport || !state.stats?.flowDiagram);
+      els.includeReleaseFlow.disabled = els.releaseCopyBtn.disabled;
       els.downloadBtn.disabled = !canExport;
-      const notice = report && !sameRange
-        ? `当前显示的是 ${report.repoFullName}（${report.base} → ${report.head}）的报告。请为所选范围生成日志后再复制 Release 正文。`
-        : '';
       if (els.reportRangeHint.textContent !== notice) els.reportRangeHint.textContent = notice;
       els.reportRangeHint.classList.toggle('hidden', !notice);
     }
 
+    function discardEstimate(els) {
+      state.estimateGeneration++;
+      state.estimate = null;
+      if (els) {
+        els.generateBtn.textContent = '生成变更日志';
+        els.estimateHint.textContent = '';
+        els.estimateHint.classList.add('hidden');
+      }
+    }
+
     function setCompareRange(els, base, head) {
+      if (els.baseInput.value !== base || els.headInput.value !== head) discardEstimate(els);
       els.baseInput.value = base;
       els.headInput.value = head;
       syncExportControls(els);
@@ -4026,7 +4601,8 @@
         els.rawOutput.classList.add('hidden');
         els.renderedOutput.classList.toggle('hidden', !hasMarkdown);
         if (hasMarkdown) {
-          renderMarkdownSafely(els.renderedOutput, state.markdown);
+          const preview = linkReportCommits(state.markdown, state.stats?.commitLinks, state.lastRange?.repoFullName);
+          renderMarkdownSafely(els.renderedOutput, preview, state.lastRange ? state.stats?.flowDiagram : null);
         } else {
           els.renderedOutput.replaceChildren();
         }
@@ -4134,6 +4710,7 @@
       els.provEndpoint.value = existingProvider ? existingProvider.endpoint : '';
       els.provModel.value = existingProvider ? existingProvider.model : '';
       els.provKey.value = existingProvider ? existingProvider.apiKey : '';
+      state.providerKeyOrigin = providerEndpointOrigin(els.provType.value, els.provEndpoint.value);
       els.provKey.classList.add('secret-masked');
       els.toggleProvKeyBtn.textContent = '显示';
       els.providerEditor.classList.remove('hidden');
@@ -4256,13 +4833,17 @@
       return 'githubAiChangelogRangeV1:' + repoFullName.toLowerCase();
     }
 
-    function rememberSuccessfulRange(repoFullName, base, head) {
-      state.lastRange = { repoFullName, base, head };
+    function rememberSuccessfulRange(repoFullName, base, head, revision) {
+      state.recoverableReport = null;
+      state.lastRange = { repoFullName, base, head, revision };
       GM_setValue(rangeStorageKey(repoFullName), { base, head });
     }
 
     function setGeneratingState(isGenerating) {
       const els = ensureDrawer();
+      if (isGenerating && !state.isEstimating && state.lastRange && state.markdown) {
+        state.recoverableReport = { range: state.lastRange, markdown: state.markdown, stats: state.stats };
+      }
       state.isGenerating = isGenerating;
       els.generateBtn.disabled = isGenerating || !state.repo;
       els.latestTagBtn.disabled = isGenerating || !state.repo;
@@ -4301,45 +4882,55 @@
       }
 
       const commitsOnly = els.commitsOnlyCheckbox.checked;
+      const allCommits = els.allCommitsCheckbox.checked;
       const { owner, repo } = state.repo;
       const { language, maxPatchChars, customPrompt } = state.settings;
       const browserLanguage = detectBrowserLanguage();
       const promptOptions = { owner, repo, base, head, language, browserLanguage, maxPatchChars, customPrompt, commitsOnly };
+      const repoSession = state.repoSession;
+      const snapshot = !estimateOnly && !bypassCache ? state.estimate : null;
+      discardEstimate(els);
+      const estimateGeneration = state.estimateGeneration;
       const cacheKey = estimateOnly ? '' : buildCacheKey(
         owner,
         repo,
         base,
         head,
         activeProvider.id,
-        resolveOutputLanguage(language, browserLanguage).localeCode,
+        snapshot?.promptContext.grounding.localeCode ?? resolveOutputLanguage(language, browserLanguage).localeCode,
         commitsOnly,
         {
           provider: activeProvider,
+          allCommits,
           maxPatchChars,
           customPrompt
         }
       );
 
-      let staleCacheNote = '';
-      if (!estimateOnly && !bypassCache) {
-        const cache = loadCache();
-        const cachedEntry = cache[cacheKey];
-        if (isCacheEntryFresh(cachedEntry)) {
-          state.markdown = cachedEntry.markdown;
-          state.stats = cachedEntry.stats || null;
-          rememberSuccessfulRange(repoFullName, base, head);
-          renderStats(els.statsBar, state.stats);
-          updateOutputView();
-          setBanner(
-            els.statusBanner,
-            `已命中本地缓存结果（缓存于 ${formatCacheAge(cachedEntry.updatedAt)}），可点击「重新生成」向 AI 重新请求。`,
-            'ok'
-          );
-          return;
-        }
-        if (cachedEntry && cachedEntry.markdown) {
-          staleCacheNote = `本地缓存已过期（${formatCacheAge(cachedEntry.updatedAt)}），`;
-        }
+      const cachedEntry = cacheKey && !bypassCache
+        ? loadCache()[cacheKey] ?? loadCache(LEGACY_TEXT_CACHE_STORE_NAME)[cacheKey] : null;
+      const freshCache = isCacheEntryFresh(cachedEntry);
+      const cachedRevision = readCachedRevision(cachedEntry);
+      function showCachedReport() {
+        const restored = restoreCachedChangelog(cachedEntry);
+        state.markdown = restored.markdown;
+        state.stats = cachedEntry.stats ? {
+          ...cachedEntry.stats,
+          flowDiagram: restored.flowDiagram,
+          commitLinks: restored.markdown === cachedEntry.markdown ? cachedEntry.stats.commitLinks : []
+        } : null;
+        rememberSuccessfulRange(repoFullName, base, head, compareRevision(base, head) || cachedRevision);
+        renderStats(els.statsBar, state.stats);
+        updateOutputView();
+        setBanner(
+          els.statusBanner,
+          `已命中本地缓存结果（缓存于 ${formatCacheAge(cachedEntry.updatedAt)}），可点击「重新生成」向 AI 重新请求。`,
+          'ok'
+        );
+      }
+      if (freshCache && compareRevision(base, head)) {
+        showCachedReport();
+        return;
       }
 
       state.isEstimating = estimateOnly;
@@ -4364,7 +4955,7 @@
         return minutes > 0 ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`;
       };
       const renderProgress = () => {
-        if (!state.isGenerating) {
+        if (!state.isGenerating || state.repoSession !== repoSession) {
           return;
         }
         const pieces = [phaseText, formatElapsed()];
@@ -4387,31 +4978,71 @@
         renderProgress();
       };
       progressTimer = setInterval(renderProgress, 1000);
-      setPhase(`${staleCacheNote}正在拉取 ${base}...${head} 的 GitHub 对比数据`);
+      const staleCacheNote = cachedEntry?.markdown && !freshCache ? '本地缓存已过期，' : '';
+      setPhase(snapshot ? '正在使用本次预估的数据' : `${staleCacheNote}正在拉取 ${base}...${head} 的 GitHub 对比数据`);
 
       try {
-        const compareUrl = buildCompareApiUrl(owner, repo, base, head);
-        const compareReq = gmFetchText({
-          url: compareUrl,
-          headers: buildGitHubHeaders(),
-          timeout: 45000
-        });
-        state.activeRequest = compareReq;
-        const compareRes = await compareReq.promise;
-
-        if (compareRes.status < 200 || compareRes.status >= 300) {
-          throw new Error(formatGitHubError(compareRes.status, compareRes.responseText, compareRes.responseHeaders));
+        let revision = snapshot?.revision;
+        let etag = snapshot?.etag;
+        let compareData;
+        const headers = buildGitHubHeaders();
+        async function requestCompare(url, requestHeaders = headers) {
+          const request = gmFetchText({ url, headers: requestHeaders, timeout: 45000 });
+          state.activeRequest = request;
+          const response = await request.promise;
+          if (state.repoSession !== repoSession) throw new Error('仓库已切换');
+          if (response.status !== 304 && (response.status < 200 || response.status >= 300)) {
+            throw new Error(formatGitHubError(response.status, response.responseText, response.responseHeaders));
+          }
+          return response;
         }
-
-        const compareData = JSON.parse(compareRes.responseText || '{}');
-        if (compareData.total_commits === 0 && (!Array.isArray(compareData.files) || compareData.files.length === 0)) {
-          throw new Error(`${base} 与 ${head} 之间没有差异（total_commits = 0）。请检查起止顺序是否正确。`);
+        if (!snapshot) {
+          const validationTag = freshCache && cachedRevision && cachedEntry.etag;
+          const compareRes = await requestCompare(buildCompareApiUrl(owner, repo, base, head),
+            validationTag ? { ...headers, 'If-None-Match': validationTag } : headers);
+          if (compareRes.status === 304 && validationTag) {
+            showCachedReport();
+            return;
+          }
+          compareData = JSON.parse(compareRes.responseText);
+          revision = compareRevision(base, head, compareData);
+          const priorReport = state.lastRange || state.recoverableReport?.range;
+          if (revision && reportMatchesRange(priorReport, repoFullName, base, head)) {
+            priorReport.latestRevision = revision;
+          }
+          if (compareData.total_commits === 0 && !compareData.files?.length) {
+            throw new Error(`${base} 与 ${head} 之间没有差异（total_commits = 0）。请检查起止顺序是否正确。`);
+          }
+          etag = /^etag:[ \t]*([^\r\n]+)/im.exec(compareRes.responseHeaders || '')?.[1].trim();
         }
-
-        const promptContext = buildChangelogPromptContext(compareData, promptOptions);
+        if (freshCache && revision && cachedRevision === revision) {
+          showCachedReport();
+          return;
+        }
+        if (allCommits && compareData && compareData.total_commits > compareData.commits?.length) {
+          if (!revision) throw new Error('无法确定对比两端的提交 SHA，请重新选择范围后再补齐提交。');
+          const [baseSha, headSha] = revision.split('...');
+          const pinnedUrl = buildCompareApiUrl(owner, repo, baseSha, headSha);
+          setPhase(`正在分页读取 ${compareData.total_commits} 条提交`);
+          compareData = await completeCompareCommits(compareData, pinnedUrl,
+            async url => JSON.parse((await requestCompare(url)).responseText),
+            (received, total) => setPhase(`正在分页读取提交（${received}/${total}）`));
+        }
+        const promptContext = snapshot?.promptContext || buildChangelogPromptContext(compareData, promptOptions);
         if (estimateOnly) {
-          const { promptChars, estimatedTokens } = promptContext.stats;
-          setBanner(els.statusBanner, `${base} → ${head}：输入 ${promptChars} 字符，粗估 ${estimatedTokens} tokens（按 UTF-8 每 4 字节折算，实际值随模型而异）。`, 'info');
+          if (estimateGeneration !== state.estimateGeneration) {
+            setBanner(els.statusBanner, '范围或生成偏好已更改，请重新预估。', 'info');
+            return;
+          }
+          const stats = promptContext.stats;
+          const diffNote = stats.commitsOnly ? '仅使用提交摘要'
+            : `采用 ${stats.includedPatchCount} 个 Diff（截短 ${stats.partiallyTruncatedPatchCount}，省略 ${stats.omittedPatchCount}）`;
+          const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+          state.estimate = { promptContext, revision, etag };
+          els.estimateHint.textContent = `${time} 预估 · ${base} → ${head} · 提交 ${stats.returnedCommits}/${stats.totalCommits} · 文件 ${stats.listedFiles}${stats.filesTruncated ? '（已达接口上限）' : ''} · ${diffNote} · 输入 ${stats.promptChars} 字符，粗估 ${stats.estimatedTokens} tokens。`;
+          els.estimateHint.classList.remove('hidden');
+          els.generateBtn.textContent = '按本次预估生成';
+          setBanner(els.statusBanner, '');
           return;
         }
 
@@ -4423,10 +5054,10 @@
           warnings.push(`Commit 数量 (${promptContext.stats.totalCommits}) 超过 GitHub Compare API 单次 250 条上限，仅能覆盖接口返回部分。`);
         }
         if (promptContext.stats.filesTruncated) {
-          warnings.push('变更文件数达到 GitHub Compare API 300 文件上限，部分文件未在接口中返回。');
+          warnings.push('变更文件清单达到 GitHub Compare API 的 300 项上限，可能还有其他文件。');
         }
         if (promptContext.stats.omittedPatchCount > 0 || promptContext.stats.partiallyTruncatedPatchCount > 0) {
-          warnings.push(`已按字符预算自动裁剪部分大文件 Diff（未展示 ${promptContext.stats.omittedPatchCount} 个、截断 ${promptContext.stats.partiallyTruncatedPatchCount} 个），全部 Commit 与文件列表仍已保留。`);
+          warnings.push(`已按字符预算裁剪 Diff（省略 ${promptContext.stats.omittedPatchCount} 个、截短 ${promptContext.stats.partiallyTruncatedPatchCount} 个）。`);
         }
         if (warnings.length > 0) {
           setPhase(`正在调用 ${activeProvider.name} 生成中（${warnings.length} 条范围提示）`);
@@ -4462,6 +5093,7 @@
           data: aiRequestSpec.body,
           timeout: 120000,
           onProgress(rawChunkText) {
+            if (state.repoSession !== repoSession) return;
             const chunk = parseAiResponseChunk(activeProvider.type, rawChunkText, parseCursor, false);
             parseCursor = chunk.cursor;
             receivedStop ||= chunk.done;
@@ -4491,6 +5123,7 @@
           clearTimeout(pendingRenderTimer);
           pendingRenderTimer = null;
         }
+        if (state.repoSession !== repoSession) return;
 
         const finalChunk = parseAiResponseChunk(activeProvider.type, aiRes.responseText || '', parseCursor, true);
         if (finalChunk.textDelta) {
@@ -4507,11 +5140,13 @@
         if (!validatedChangelog.isStructured) {
           warnings.push('模型未按 JSON 契约返回，已启用标准框架兜底排版。');
         }
-        state.markdown = compileCanonicalChangelog(validatedChangelog, promptContext);
-        rememberSuccessfulRange(repoFullName, base, head);
+        const report = compileChangelogReport(validatedChangelog, promptContext);
+        state.markdown = report.markdown;
+        state.stats = { ...promptContext.stats, commitLinks: report.commitLinks, flowDiagram: report.flowDiagram };
+        rememberSuccessfulRange(repoFullName, base, head, revision);
         updateOutputView();
 
-        saveCacheEntry(cacheKey, { markdown: state.markdown, stats: state.stats });
+        saveCacheEntry(cacheKey, { markdown: state.markdown, stats: state.stats, revision, etag });
         if (progressTimer) {
           clearInterval(progressTimer);
           progressTimer = null;
@@ -4526,6 +5161,7 @@
           clearInterval(progressTimer);
           progressTimer = null;
         }
+        if (state.repoSession !== repoSession) return;
         if (err && err.isAbort) {
           setBanner(els.statusBanner, '已停止生成。', 'warn');
         } else {
@@ -4556,9 +5192,29 @@
       els.modelSelect.classList.add('hidden');
     }
 
+    function syncProviderKeyOrigin(els) {
+      const origin = providerEndpointOrigin(els.provType.value, els.provEndpoint.value);
+      if (els.provKey.value && (!origin || origin !== state.providerKeyOrigin)) {
+        els.provKey.value = '';
+        setBanner(els.providerTestBanner, '服务地址已更改，已清空原 API Key。新服务如需认证，请重新填写。', 'warn');
+      }
+      state.providerKeyOrigin = origin;
+    }
+
+    function readProviderDraft(els) {
+      syncProviderKeyOrigin(els);
+      return {
+        name: els.provName.value.trim(),
+        type: els.provType.value,
+        endpoint: els.provEndpoint.value.trim(),
+        model: els.provModel.value.trim(),
+        apiKey: els.provKey.value.trim()
+      };
+    }
+
     async function loadModelChoices(els) {
       clearModelChoices(els);
-      const draft = { type: els.provType.value, endpoint: els.provEndpoint.value.trim(), apiKey: els.provKey.value.trim() };
+      const draft = readProviderDraft(els);
       let request;
       try {
         if (!draft.endpoint) throw new Error('请先填写 API Endpoint。');
@@ -4594,14 +5250,8 @@
       const els = ensureDrawer();
       resetProviderFeedback(els);
       let request = null;
-      const draft = {
-        id: state.editingProviderId || 'test',
-        name: els.provName.value.trim() || 'Test',
-        type: els.provType.value,
-        endpoint: els.provEndpoint.value.trim(),
-        model: els.provModel.value.trim(),
-        apiKey: els.provKey.value.trim()
-      };
+      const draft = readProviderDraft(els);
+      draft.name ||= 'Test';
       try {
         const spec = buildAiRequest(draft, 'Reply with OK.', 'OK', { stream: true, maxTokens: 64 });
         const targetHost = (() => {
@@ -4742,6 +5392,7 @@
       for (const picker of [els.baseInput, els.headInput]) {
         const onEdit = () => {
           els.rangeEdited = true;
+          discardEstimate(els);
           syncExportControls(els);
         };
         picker.input.addEventListener('input', onEdit);
@@ -4780,7 +5431,21 @@
       els.refreshRefsBtn.addEventListener('click', () => fetchRepoRefs(true));
       els.generateBtn.addEventListener('click', () => runGenerate(false));
       els.estimateBtn.addEventListener('click', () => runGenerate(false, true));
+      els.commitsOnlyCheckbox.addEventListener('change', () => discardEstimate(els));
+      els.allCommitsCheckbox.addEventListener('change', () => discardEstimate(els));
       els.regenerateBtn.addEventListener('click', () => runGenerate(true));
+      els.restoreReportBtn.addEventListener('click', () => {
+        const report = state.recoverableReport;
+        if (state.isGenerating || !report || report.range.repoFullName !== state.repo?.repoFullName) return;
+        state.markdown = report.markdown;
+        state.stats = report.stats;
+        state.lastRange = report.range;
+        state.recoverableReport = null;
+        renderStats(els.statsBar, state.stats);
+        updateOutputView();
+        setBanner(els.statusBanner, `已恢复上次完整报告（${report.range.base} → ${report.range.head}）。`, els.releaseCopyBtn.disabled ? 'warn' : 'ok');
+        els.regenerateBtn.focus();
+      });
       els.abortBtn.addEventListener('click', () => {
         if (state.activeRequest) {
           state.activeRequest.abort();
@@ -4841,7 +5506,7 @@
         if (els.releaseCopyBtn.disabled) {
           return;
         }
-        void copyWithFeedback(els.releaseCopyBtn, extractReleaseNotes(state.markdown), '复制 Release 正文');
+        void copyWithFeedback(els.releaseCopyBtn, extractReleaseNotes(state.markdown, state.stats?.flowDiagram, els.includeReleaseFlow.checked), '复制 Release 正文');
       });
 
       els.downloadBtn.addEventListener('click', () => {
@@ -4870,9 +5535,16 @@
         resetProviderFeedback(els);
         els.modelSelect.value = els.provModel.value;
       });
-      els.provType.addEventListener('change', () => clearModelChoices(els));
+      els.provType.addEventListener('change', () => {
+        clearModelChoices(els);
+        syncProviderKeyOrigin(els);
+      });
       els.provEndpoint.addEventListener('input', () => clearModelChoices(els));
-      els.provKey.addEventListener('input', () => clearModelChoices(els));
+      els.provEndpoint.addEventListener('change', () => syncProviderKeyOrigin(els));
+      els.provKey.addEventListener('input', () => {
+        clearModelChoices(els);
+        state.providerKeyOrigin = providerEndpointOrigin(els.provType.value, els.provEndpoint.value);
+      });
       els.cancelProviderBtn.addEventListener('click', () => {
         clearModelChoices(els);
         els.providerEditor.classList.add('hidden');
@@ -4890,6 +5562,7 @@
           els.provEndpoint.value = preset.endpoint;
           els.provModel.value = preset.model;
           setBanner(els.providerTestBanner, preset.hint || '', 'info');
+          syncProviderKeyOrigin(els);
         });
       });
 
@@ -4897,11 +5570,7 @@
         resetProviderFeedback(els);
         const candidate = normalizeProviderConfig({
           id: state.editingProviderId || `prov_${Date.now()}`,
-          name: els.provName.value,
-          type: els.provType.value,
-          endpoint: els.provEndpoint.value,
-          model: els.provModel.value,
-          apiKey: els.provKey.value
+          ...readProviderDraft(els)
         });
         if (!candidate.name || !candidate.endpoint || !candidate.model) {
           setBanner(els.providerTestBanner, '请填写服务名称、Endpoint 和模型名称。', 'warn');
@@ -4933,6 +5602,7 @@
       });
 
       els.savePrefsBtn.addEventListener('click', () => {
+        discardEstimate(els);
         const parsedBudget = Number(els.prefBudget.value);
         const chosenLang = els.prefLanguage.value;
         state.settings.language = ['auto', 'zh-CN', 'zh-TW', 'en'].includes(chosenLang) ? chosenLang : 'auto';
@@ -4964,7 +5634,7 @@
         els.generateBtn.disabled = state.isGenerating;
         els.latestTagBtn.disabled = state.isGenerating;
         initializeRange(els, state.repo);
-        if (!state.isGenerating && !state.markdown) {
+        if (!state.isGenerating && !state.markdown && !state.recoverableReport) {
           if (state.settings.providers.length === 0) {
             setBanner(els.statusBanner, '首次使用请先点击右上角「设置」添加一个 AI 服务配置。', 'info');
           } else {
@@ -5056,6 +5726,11 @@
       });
 
       if (!parsedRepo) {
+        if (state.repo) {
+          state.repoSession++;
+          discardEstimate(drawerElements);
+        }
+        state.recoverableReport = null;
         if (state.activeRequest) {
           state.activeRequest.abort();
           state.activeRequest = null;
@@ -5081,6 +5756,9 @@
       }
 
       if (repoChanged) {
+        state.repoSession++;
+        discardEstimate(drawerElements);
+        state.recoverableReport = null;
         state.refsRequest = null;
         if (state.activeRequest) {
           state.activeRequest.abort();
@@ -5204,6 +5882,7 @@
       resolveOutputLanguage,
       parseGitHubRepoUrl,
       buildCompareApiUrl,
+      completeCompareCommits,
       buildLatestReleaseApiUrl,
       resolveReleaseRange,
       buildRefsApiUrls,
@@ -5212,15 +5891,23 @@
       loadRepoRefLists,
       initialRepoRange,
       reportMatchesRange,
+      reportRangeWarning,
       isNoiseFile,
       buildChangelogPromptContext,
       normalizeSectionKey,
+      normalizeFlowDiagram,
+      flowEdges,
+      flowchartMermaid,
       extractJsonObjectText,
       parseAndValidateChangelog,
       extractStreamingChangelogPreview,
       compileCanonicalChangelog,
+      compileChangelogReport,
+      linkReportCommits,
       extractReleaseNotes,
+      restoreCachedChangelog,
       normalizeEndpoint,
+      providerEndpointOrigin,
       normalizeProviderConfig,
       buildModelsRequest,
       modelIdsFromResponse,
@@ -5229,6 +5916,8 @@
       sanitizeSafeHttpUrl,
       parseMarkdownAst,
       buildCacheKey,
+      compareRevision,
+      readCachedRevision,
       isCacheEntryFresh,
       formatCacheAge,
       pruneCacheEntries,
